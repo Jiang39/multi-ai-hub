@@ -1,0 +1,6 @@
+{
+  "enabled": true,
+  "toolCapable": ["workbuddy", "xiaohuanxiong"],
+  "plainCapable": ["workbuddy", "xiaohuanxiong", "traework", "qwenwork", "qoder-intl"],
+  "minIntervalMs": 400
+}

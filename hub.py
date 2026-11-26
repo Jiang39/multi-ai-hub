@@ -20,6 +20,7 @@ import json
 import sys
 import uuid
 import time
+import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -84,6 +85,10 @@ ALIAS_ROUTES: dict[str, tuple[tuple[str, str], ...]] = {
         ("qoder-intl", "Kimi-K3.1-Pro"),
         ("traework", "kimi-k3"),
     ),
+    # 免费档只在 WorkBuddy 有真实服务；自动路由表为空时回退到 WorkBuddy。
+    "hy4flash-free": (
+        ("workbuddy", "hy4flash-free"),
+    ),
 }
 
 # Claude 系别名 → 统一别名（保留现有客户端配置，不改 base_url 就想切自动路由时）
@@ -112,6 +117,67 @@ def alias_routes(model: str) -> list[tuple[str, str]]:
 # Anthropic 原生：8899 的 /v1/messages 由 core/workbuddy_native.py 直接调用
 # WorkBuddy 上游（6 号池 / sticky 缓存 / 账号×模型冷却 / token 刷新），不依赖 8789。
 ANTHROPIC_PATHS = ("/v1/messages", "/v1/messages/count_tokens")
+
+
+def native_stream_enabled() -> bool:
+    """真流式开关：config/auto-route.json 的 streamMode == "native"（默认关闭，聚合回退）。"""
+    try:
+        cfg = ROOT / "config" / "auto-route.json"
+        if cfg.exists():
+            d = json.loads(cfg.read_text(encoding="utf-8-sig"))
+            return isinstance(d, dict) and str(d.get("streamMode") or "").lower() == "native"
+    except (OSError, ValueError):
+        pass
+    return False
+
+
+def anthropic_message_to_sse(message: dict[str, Any]) -> list[str]:
+    """把聚合 Anthropic message 包装成合法 SSE（非流式平台承接流式客户端）。
+
+    事件序列经严格解析验证：message_start → [content_* per block] → message_delta → message_stop。
+    tool_use 块在 start 时 input={}，参数通过 input_json_delta 增量送出。
+    """
+    import core.workbuddy_native as wn
+    # 入参可能是聚合 OpenAI chat.completion，先统一转成 Anthropic message。
+    if not (message.get("type") == "message" and isinstance(message.get("content"), list)):
+        message = _openai_to_anthropic(message, str(message.get("model") or ""))
+    if message.get("type") == "error":
+        # 修不好的工具参数：发 error 事件，绝不发成功 message_stop。
+        err = message.get("error") or {}
+        return [wn.format_sse("error", {"type": "error", "error": {
+            "type": err.get("type") or "api_error",
+            "message": str(err.get("message") or "tool error")[:300]}})]
+    header = {k: v for k, v in message.items() if k != "content"}
+    header["content"] = []
+    events: list[tuple[str, dict[str, Any]]] = [
+        ("message_start", {"type": "message_start", "message": header}),
+    ]
+    for i, block in enumerate(message.get("content") or []):
+        if not isinstance(block, dict):
+            continue
+        btype = block.get("type")
+        cb = dict(block)
+        if btype == "text":
+            cb["text"] = ""
+        elif btype == "tool_use":
+            cb["input"] = {}
+        events.append(("content_block_start", {"type": "content_block_start",
+                                               "index": i, "content_block": cb}))
+        if btype == "text" and block.get("text"):
+            events.append(("content_block_delta", {"type": "content_block_delta", "index": i,
+                                                   "delta": {"type": "text_delta", "text": block["text"]}}))
+        elif btype == "tool_use" and block.get("input"):
+            events.append(("content_block_delta", {"type": "content_block_delta", "index": i,
+                                                   "delta": {"type": "input_json_delta",
+                                                             "partial_json": json.dumps(block["input"], ensure_ascii=False)}}))
+        events.append(("content_block_stop", {"type": "content_block_stop", "index": i}))
+    events.append(("message_delta", {"type": "message_delta",
+                                     "delta": {"stop_reason": message.get("stop_reason") or "end_turn",
+                                               "stop_sequence": None},
+                                     "usage": message.get("usage") or {}}))
+    events.append(("message_stop", {"type": "message_stop"}))
+    return [wn.format_sse(ev, data) for ev, data in events]
+
 
 def _anthropic_to_openai_messages(req: dict[str, Any]) -> list[dict[str, Any]]:
     """Anthropic messages/system → OpenAI messages（新平台适配器用）。"""
@@ -152,6 +218,39 @@ def _anthropic_to_openai_messages(req: dict[str, Any]) -> list[dict[str, Any]]:
     return msgs
 
 
+def _repair_tool_json(raw: str) -> dict[str, Any] | None:
+    """修复流式截断的 tool arguments JSON；修不好返回 None。"""
+    raw = (raw or "").strip() or "{}"
+    try:
+        d = json.loads(raw)
+        return d if isinstance(d, dict) else None
+    except ValueError:
+        pass
+    # 只允许结构性截断（末尾缺 } 或逗号），不能是字符串中间被截断：
+    # 统计未转义引号数，奇数说明截在字符串内，补全会得到错误的短字符串。
+    in_string = False
+    escaped = False
+    for ch in raw:
+        if escaped:
+            escaped = False
+            continue
+        if ch == "\\":
+            escaped = True
+            continue
+        if ch == '"':
+            in_string = not in_string
+    if in_string:
+        return None
+    for fix in (raw + "}", raw.rstrip(",") + "}"):
+        try:
+            d = json.loads(fix)
+            if isinstance(d, dict):
+                return d
+        except ValueError:
+            continue
+    return None
+
+
 def _openai_to_anthropic(result: dict[str, Any], model: str) -> dict[str, Any]:
     """OpenAI chat.completion dict → Anthropic message dict。"""
     if "error" in result:
@@ -166,10 +265,11 @@ def _openai_to_anthropic(result: dict[str, Any], model: str) -> dict[str, Any]:
         blocks.append({"type": "text", "text": str(content)})
     for tc in msg.get("tool_calls") or []:
         fn = (tc.get("function") or {}) if isinstance(tc, dict) else {}
-        try:
-            args = json.loads(fn.get("arguments") or "{}")
-        except ValueError:
-            args = {}
+        args = _repair_tool_json(fn.get("arguments") or "{}")
+        if args is None:
+            # 修不好绝不发空参数的成功 tool_use，发 error 让客户端感知。
+            return {"type": "error", "error": {"type": "api_error",
+                    "message": f"工具参数 JSON 截断且无法修复: {fn.get('name') or ''}"}}
         blocks.append({"type": "tool_use", "id": tc.get("id") or "",
                        "name": fn.get("name") or "", "input": args})
     u = result.get("usage") or {}
@@ -524,6 +624,15 @@ PAGE = r"""<!DOCTYPE html>
       <div class="panel-head"><span class="panel-title">模型限流状态</span><span class="panel-note" id="status-meta"></span></div>
       <div id="model-status" class="dim" style="padding:14px">加载中…</div>
     </div>
+    <div class="panel" style="margin-top:14px">
+      <div class="panel-head"><span class="panel-title">平台用量统计（route-log）</span><span class="panel-note">route-log 统计；WorkBuddy 用量见上方“用量”卡片</span></div>
+      <div id="platform-usage" class="dim" style="padding:14px">加载中…</div>
+    </div>
+    <div class="panel" style="margin-top:14px">
+      <div class="panel-head"><span class="panel-title">路由观测</span><span class="panel-note" id="route-meta">成功率 / 最近50</span></div>
+      <div id="route-stats" class="dim" style="padding:14px">加载中…</div>
+    </div>
+  </div>
   </div>
 </div>
 <script>
@@ -634,15 +743,44 @@ function renderModelStatus(d) {
 function renderAll() {
   if (CACHE.overview) renderCredits(CACHE.overview);
 }
+function renderPlatformUsage(d) {
+  const el = document.getElementById('platform-usage');
+  const per = (d && d.platforms) || {};
+  const keys = Object.keys(per);
+  if (!keys.length) { el.innerHTML = '<div class="empty">暂无路由用量记录</div>'; return; }
+  const w = d.window || {};
+  const win = (label, days) => { const v = w[label] || {calls:0, in:0, out:0};
+    return `<span style="margin-right:14px">${days}：${v.calls} 次 / 入 ${v.in} / 出 ${v.out}</span>`; };
+  const summary = '<div class="panel-note" style="margin-bottom:8px">' +
+    win('today','今日') + win('last7','7天') + win('last30','30天') + '</div>';
+  el.innerHTML = summary + '<div class="table-wrap"><table><thead><tr><th>平台</th><th class="num">调用</th><th class="num">输入 tokens</th><th class="num">输出 tokens</th><th class="num">credit(若有)</th></tr></thead><tbody>' +
+    keys.map(k => { const v = per[k]; return `<tr><td>${k}</td><td class="num">${v.calls}</td><td class="num">${v.in}</td><td class="num">${v.out}</td><td class="num">${fmt(v.credit)}</td></tr>`; }).join('') +
+    '</tbody></table></div>';
+}
+function renderRouteStats(d) {
+  const el = document.getElementById('route-stats');
+  const per = (d && d.platforms) || {};
+  const keys = Object.keys(per);
+  if (!keys.length) { el.innerHTML = '<div class="empty">暂无路由记录</div>'; return; }
+  const rows = keys.map(k => { const v = per[k]; return `<tr><td>${k}</td><td class="num">${v.calls}</td><td class="num">${v.rate}%</td><td class="num">${v.fail}</td></tr>`; }).join('');
+  const recent = (d.recent || []).slice(-8).reverse().map(r =>
+    `<tr><td>${(r.ts||'').slice(11,19)}</td><td>${r.platform}</td><td>${r.reason}</td><td>${r.ok ? 'OK' : (r.error_type||'FAIL')}</td></tr>`).join('');
+  el.innerHTML = '<div class="table-wrap"><table><thead><tr><th>平台</th><th class="num">调用</th><th class="num">成功率</th><th class="num">失败</th></tr></thead><tbody>' + rows + '</tbody></table></div>' +
+    '<div class="panel-note" style="margin-top:10px">最近路由</div><div class="table-wrap"><table><thead><tr><th>时间</th><th>平台</th><th>原因</th><th>结果</th></tr></thead><tbody>' + recent + '</tbody></table></div>';
+}
 async function load() {
-  const [overview, models, usage] = await Promise.all([
+  const [overview, models, usage, pusage, rstats] = await Promise.all([
     fetch('/api/overview',{cache:'no-store'}).then(r=>r.json()),
     fetch('/api/models',{cache:'no-store'}).then(r=>r.json()),
     fetch('/api/usage',{cache:'no-store'}).then(r=>r.json()),
+    fetch('/api/platform-usage',{cache:'no-store'}).then(r=>r.json()),
+    fetch('/api/route-stats',{cache:'no-store'}).then(r=>r.json()),
   ]);
   CACHE.usage = usage;
   renderCredits(overview);
   renderModelStatus(models);
+  renderPlatformUsage(pusage);
+  renderRouteStats(rstats);
 }
 load().catch(e => { document.getElementById('meta').textContent = '加载失败: ' + e; });
 setInterval(load, 10000);
@@ -733,6 +871,11 @@ class PanelHandler(LocalOnlyMixin, BaseHTTPRequestHandler):
             self._json(self.svc.status())
         elif path == "/api/usage":
             self._json(self.svc.usage())
+        elif path == "/api/platform-usage":
+            self._json(self.svc.platform_usage())
+        elif path == "/api/route-stats":
+            from core.auto_route import route_stats
+            self._json(route_stats())
         elif path == "/api/models":
             self._json(self.svc.model_status())
         elif path == "/api/limits":
@@ -812,7 +955,10 @@ class GatewayHandler(LocalOnlyMixin, BaseHTTPRequestHandler):
         #   workbuddy/模型 → 剥掉前缀，走原生协议（上游不认识带前缀的模型名，直接传会 11102）
         #   其它平台/模型   → 走对应适配器
         model_name = payload.get("model") if isinstance(payload.get("model"), str) else ""
+        forced_wb = False
         if model_name.startswith("workbuddy/"):
+            # 显式 workbuddy/ 前缀：剥掉给上游，但强制 WorkBuddy，不进自动路由池。
+            forced_wb = True
             payload = {**payload, "model": model_name[len("workbuddy/"):]}
             model_name = payload["model"]
         elif "/" in model_name:
@@ -821,9 +967,77 @@ class GatewayHandler(LocalOnlyMixin, BaseHTTPRequestHandler):
                 self._json(resp, 200 if resp.get("type") != "error" else 400)
                 return
         preferred = self.headers.get("x-wb-account")
-        # 统一别名 → WorkBuddy 真实模型：让只显示模型的客户端无需关心平台。
+        # 统一别名 → 按能力分级 + 会话 sticky 选平台。
+        # 显式前缀（workbuddy/xxx 或 平台/xxx）已在上面处理，这里只处理别名。
         model_name = payload.get("model") if isinstance(payload.get("model"), str) else ""
-        if model_name in ALIAS_ROUTES:
+        from core.auto_route import (enabled as auto_enabled, filter_routes, request_features,
+                                     route_log, session_hash, should_migrate)
+        from core.route_policy import get_sticky_router
+        shash = session_hash(payload, self.headers.get("x-hub-session"))
+        feature = request_features(payload)
+        picked: tuple[str, str] | None = None
+        if forced_wb:
+            # 显式 workbuddy/ 前缀：直接绑定 WorkBuddy，跳过能力池与 sticky。
+            picked = ("workbuddy", model_name)
+        else:
+            base_routes = alias_routes(model_name)
+            if not auto_enabled():
+                base_routes = [(p, m) for p, m in base_routes if p == "workbuddy"] or base_routes
+            logged = self._logged_platforms()
+            routes = filter_routes(base_routes, feature, logged)
+            if routes:
+                router = get_sticky_router(routes)
+                picked = router.pick(shash, logged)
+        if picked and picked[0] != "workbuddy":
+            # 真流式：仅小浣熊 + 纯文本 + stream:true + 开关开启；失败自动回退聚合路径。
+            if (payload.get("stream") is True and picked and picked[0] in ("xiaohuanxiong", "traework")
+                    and feature == "plain" and native_stream_enabled()):
+                if self._native_stream_anthropic(picked[0], picked[1], payload, shash):
+                    return
+            # 非 WorkBuddy：适配器只能非流式聚合 → 用 _auto_chat 走 svc.chat 并包装 SSE
+            pid, mid = picked
+            oa_payload = {
+                "model": mid,
+                "messages": _anthropic_to_openai_messages(payload),
+                "max_tokens": payload.get("max_tokens") or 4096,
+                "stream": False,
+            }
+            # tools 转成 OpenAI 格式（Anthropic input_schema → function.parameters）
+            tools = [{"type": "function", "function": {
+                "name": t["name"], "description": t.get("description") or "",
+                "parameters": t.get("input_schema") or {"type": "object", "properties": {}}}}
+                for t in (payload.get("tools") or []) if isinstance(t, dict) and isinstance(t.get("name"), str)]
+            if tools:
+                oa_payload["tools"] = tools
+            result = self._auto_chat(oa_payload, model_name, preferred, shash, "anthropic",
+                                     first_route=picked)
+            err = result.get("error") or {}
+            if "error" in result:
+                self._json({"type": "error", "error": {"type": "api_error",
+                            "message": str(err.get("message") or err)[:300]}}, 400)
+                return
+            if not _openai_to_anthropic(result, mid).get("content"):
+                self._json({"type": "error", "error": {"type": "api_error",
+                            "message": "上游返回空内容（可能排队）"}}, 400)
+                return
+            if payload.get("stream") is True:
+                self.send_response(200)
+                self.send_header("content-type", "text/event-stream; charset=utf-8")
+                self.send_header("cache-control", "no-cache")
+                self.send_header("x-accel-buffering", "no")
+                self.send_header("x-wb-model-used", mid)
+                self.end_headers()
+                for chunk in anthropic_message_to_sse(result):
+                    self.wfile.write(chunk.encode("utf-8"))
+                    self.wfile.flush()
+            else:
+                # 非流式 Anthropic 客户端必须拿到 Anthropic message，而不是 OpenAI completion。
+                self._json(_openai_to_anthropic(result, mid), 200)
+            return
+        if picked and picked[0] == "workbuddy":
+            payload = {**payload, "model": picked[1]}
+        elif model_name in ALIAS_ROUTES:
+            # 兜底：该特征下无可用池，仍走 WorkBuddy（保持旧行为）
             wb_model = next((mid for pid, mid in ALIAS_ROUTES[model_name] if pid == "workbuddy"), None)
             if wb_model:
                 payload = {**payload, "model": wb_model}
@@ -833,6 +1047,15 @@ class GatewayHandler(LocalOnlyMixin, BaseHTTPRequestHandler):
             self._json({"type": "error", "error": {"type": "api_error",
                         "message": f"网关内部错误：{str(e)[:150]}"}}, 500)
             return
+        # WorkBuddy 原生路径也记一条路由日志（与其它平台口径一致）
+        try:
+            route_log(endpoint="anthropic", session_hash=shash,
+                      platform=picked[0] if picked else "workbuddy",
+                      model=str(payload.get("model") or model_name), reason=feature,
+                      ok=status < 400,
+                      error_type=str((result.get("error") or {}).get("type") or "") if isinstance(result, dict) else "")
+        except Exception:
+            pass
         if is_stream:
             self.send_response(status)
             self.send_header("content-type", "text/event-stream; charset=utf-8")
@@ -867,6 +1090,147 @@ class GatewayHandler(LocalOnlyMixin, BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(data)
 
+    _LOGGED_CACHE_TTL = 300.0  # WorkBuddy discover_accounts 解密 6 账号约 3s，不能每请求调用
+    _logged_cache: tuple[float, frozenset[str]] | None = None  # 类级：handler 每请求新建实例
+    _logged_cache_lock = threading.Lock()
+
+    def _logged_platforms(self) -> set[str]:
+        now = time.monotonic()
+        cached = GatewayHandler._logged_cache
+        if cached and now - cached[0] < self._LOGGED_CACHE_TTL:
+            return set(cached[1])
+        with GatewayHandler._logged_cache_lock:
+            cached = GatewayHandler._logged_cache
+            if cached and now - cached[0] < self._LOGGED_CACHE_TTL:
+                return set(cached[1])
+            out: set[str] = set()
+            for pid, adapter in self.svc.adapters.items():
+                try:
+                    if adapter.discover_accounts():
+                        out.add(pid)
+                except Exception:
+                    pass
+            GatewayHandler._logged_cache = (now, frozenset(out))
+            return out
+
+    def _native_stream_anthropic(self, platform: str, mid: str, payload: dict[str, Any], shash: str) -> bool:
+        """实验真流式 → Anthropic SSE。返回 False 表示失败，调用方回退聚合路径。"""
+        import core.protocols as pr
+        import core.workbuddy_native as wn
+        from core.auto_route import route_log
+        from core.governance import RATE_GATE
+        oa_payload = {
+            "model": mid,
+            "messages": _anthropic_to_openai_messages(payload),
+            "max_tokens": payload.get("max_tokens") or 4096,
+        }
+        started = False
+        from contextlib import ExitStack
+        try:
+            with ExitStack() as stack:
+                # 真流式也要占用账号槽位：用实际登录账号 uid，与聚合路径共享同一闸门。
+                acct_uid = "default"
+                try:
+                    accts = self.svc.adapters[platform].discover_accounts()
+                    if accts:
+                        acct_uid = accts[0].uid
+                except Exception:
+                    pass
+                stack.enter_context(RATE_GATE.slot(platform, acct_uid))
+                if platform == "xiaohuanxiong":
+                    chunks = pr.stream_chat_xiaohuanxiong(mid, oa_payload)
+                elif platform == "traework":
+                    chunks = pr.stream_chat_traework(mid, oa_payload)
+                else:
+                    return False
+                first = next(chunks, None)
+                if first is None:
+                    return False
+                self.send_response(200)
+                self.send_header("content-type", "text/event-stream; charset=utf-8")
+                self.send_header("cache-control", "no-cache")
+                self.send_header("x-accel-buffering", "no")
+                self.send_header("x-wb-model-used", mid)
+                self.end_headers()
+                started = True
+                tr = wn.AnthropicTranslator(mid, 0)
+                had_text = False
+                for event, data in tr.push(first):
+                    self.wfile.write(wn.format_sse(event, data).encode("utf-8"))
+                    self.wfile.flush()
+                    if event == "content_block_delta" and (data.get("delta") or {}).get("type") == "text_delta":
+                        had_text = True
+                for ch in chunks:
+                    for event, data in tr.push(ch):
+                        self.wfile.write(wn.format_sse(event, data).encode("utf-8"))
+                        self.wfile.flush()
+                        if event == "content_block_delta" and (data.get("delta") or {}).get("type") == "text_delta":
+                            had_text = True
+                for event, data in tr.finish():
+                    self.wfile.write(wn.format_sse(event, data).encode("utf-8"))
+                    self.wfile.flush()
+                route_log(endpoint="anthropic", session_hash=shash, platform=platform,
+                          model=mid, reason="native-stream", ok=had_text)
+                return True
+        except (BrokenPipeError, ConnectionResetError):
+            return True
+        except Exception as e:
+            if started:
+                try:
+                    self.wfile.write(wn.format_sse("error", {"type": "error", "error": {
+                        "type": "api_error", "message": str(e)[:150]}}).encode("utf-8"))
+                    self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+                return True
+            return False
+
+
+    def _auto_chat(self, payload: dict[str, Any], model: str, preferred: str | None,
+                   shash: str, endpoint: str, *, first_route: tuple[str, str] | None = None
+                   ) -> dict[str, Any]:
+        """按能力分级 + 会话 sticky 路由（OpenAI 端点）。
+
+        first_route 用于 Anthropic 端点已选好平台的场景（避免二次选择）。
+        """
+        from core.auto_route import (enabled as auto_enabled, filter_routes, request_features,
+                                     route_log, should_migrate)
+        from core.route_policy import get_sticky_router
+
+        feature = request_features(payload)
+        routes = alias_routes(model)
+        if not routes:  # 具体平台模型名或未知别名：至少提供 WorkBuddy 回退
+            routes = [(p, m) for p, m in alias_routes(normalize_alias(model))] or \
+                     [("workbuddy", workbuddy_model_map().get(model, model))]
+        if not auto_enabled():
+            routes = [(p, m) for p, m in routes if p == "workbuddy"] or [("workbuddy", model)]
+        logged = self._logged_platforms()
+        routes = filter_routes(routes, feature, logged)
+        router = get_sticky_router(routes)
+
+        result: dict[str, Any] = {}
+        pid, mid = first_route or router.pick(shash, logged)
+        reason = feature if not first_route else "pinned-by-anthropic"
+        for _ in range(len(routes) + 1):
+            if not pid:
+                break
+            result = self.svc.chat(pid, mid, payload, preferred, session_key=shash)
+            err = result.get("error") or {}
+            empty = "error" not in result and not _openai_to_anthropic(result, mid).get("content")
+            ok = "error" not in result and not empty
+            route_log(endpoint=endpoint, session_hash=shash, platform=pid, model=mid,
+                      reason=reason, ok=ok, error_type="" if ok else str(err.get("type") or "empty_content"),
+                      usage=result.get("usage") if isinstance(result.get("usage"), dict) else None)
+            if ok:
+                if isinstance(result.get("usage"), dict):
+                    result["usage"]["routed_platform"] = pid
+                break
+            if "error" in result and not should_migrate(result):
+                break  # 参数/认证错误，换平台无意义
+            pid, mid = router.advance(shash, logged)
+            reason = "fallback"  # 之后的尝试记为失败迁移，便于观测
+        return result
+
     def do_POST(self) -> None:  # noqa: N802
         if self._reject_foreign_request():
             return
@@ -892,51 +1256,17 @@ class GatewayHandler(LocalOnlyMixin, BaseHTTPRequestHandler):
         model = str(payload.get("model") or "")
         explicit = "/" in model
         preferred = self.headers.get("x-hub-account")
-        # sticky 依据：客户端给的 session id，否则用首个用户消息文本哈希
-        session_key = self.headers.get("x-hub-session")
-        if not session_key:
-            msgs = payload.get("messages") or []
-            for m in msgs:
-                if isinstance(m, dict) and m.get("role") == "user":
-                    c = m.get("content")
-                    session_key = c if isinstance(c, str) else json.dumps(c, ensure_ascii=False)
-                    break
+        from core.auto_route import session_hash, route_log, request_features
+        shash = session_hash(payload, self.headers.get("x-hub-session"))
 
         if explicit:
             platform, _, real_model = model.partition("/")
-            result = self.svc.chat(platform, real_model, payload, preferred, session_key=session_key)
+            result = self.svc.chat(platform, real_model, payload, preferred, session_key=shash)
+            route_log(endpoint="openai", session_hash=shash, platform=platform, model=real_model,
+                      reason="pinned", ok="error" not in result,
+                      error_type=str((result.get("error") or {}).get("type") or ""))
         else:
-            routes = alias_routes(model)
-            if not routes:
-                # 兼容旧 Claude 假名（走 WorkBuddy 原生映射）
-                alias = workbuddy_model_map()
-                routes = [("workbuddy", alias.get(model, model))]
-            # 会话级 sticky：同一 session 固定渠道以保住 prompt caching；
-            # 只有该渠道 429/不可用才迁移，并在本会话记住新渠道。
-            from core.route_policy import get_sticky_router
-            router = get_sticky_router(routes)
-            logged = set()
-            for pid, adapter in self.svc.adapters.items():
-                try:
-                    if adapter.discover_accounts():
-                        logged.add(pid)
-                except Exception:
-                    pass
-            result: dict[str, Any] = {}
-            pid, mid = router.pick(session_key or "", logged)
-            for _ in range(len(routes) + 1):
-                if not pid:
-                    break
-                result = self.svc.chat(pid, mid, payload, preferred, session_key=session_key)
-                err = result.get("error") or {}
-                text = f"{err.get('type', '')} {err.get('message', '')}".lower()
-                if "error" not in result:
-                    if isinstance(result.get("usage"), dict):
-                        result["usage"]["routed_platform"] = pid
-                    break
-                if not any(k in text for k in ("rate", "limit", "429", "overload", "unsupported", "unknown")):
-                    break  # 认证/参数错误，换平台也不会好
-                pid, mid = router.advance(session_key or "", logged)
+            result = self._auto_chat(payload, model, preferred, shash, "openai")
         status = 400 if "error" in result else 200
         self._json(result, status)
 

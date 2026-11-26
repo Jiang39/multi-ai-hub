@@ -1,0 +1,93 @@
+"""按能力分级路由的回归测试：tools 只进工具池，plain 进全平台池。"""
+from __future__ import annotations
+
+import unittest
+
+from core.auto_route import filter_routes, request_features, session_hash, should_migrate
+from core.route_policy import get_sticky_router
+
+ROUTES = [
+    ("workbuddy", "m"), ("traework", "m"), ("xiaohuanxiong", "m"),
+    ("qwenwork", "m"), ("loomy", "m"), ("qoder-intl", "m"),
+]
+
+
+class FeatureTests(unittest.TestCase):
+    def test_tools_field(self):
+        self.assertEqual(request_features({"tools": [{"name": "x"}]}), "tools")
+
+    def test_tool_history_without_tools_field(self):
+        payload = {"messages": [
+            {"role": "assistant", "content": "", "tool_calls": [{"id": "1"}]},
+            {"role": "tool", "tool_call_id": "1", "content": "ok"},
+        ]}
+        self.assertEqual(request_features(payload), "tools")
+
+    def test_plain(self):
+        self.assertEqual(request_features({"messages": [{"role": "user", "content": "hi"}]}), "plain")
+
+
+class PoolTests(unittest.TestCase):
+    def test_tools_pool_only_capable(self):
+        pool = filter_routes(ROUTES, "tools", {p for p, _ in ROUTES})
+        self.assertEqual({p for p, _ in pool}, {"workbuddy", "xiaohuanxiong"})
+
+    def test_plain_pool_excludes_unstable_loomy(self):
+        pool = filter_routes(ROUTES, "plain", {p for p, _ in ROUTES})
+        # Loomy 工具不稳定且纯文本曾实测 30s 超时，默认不进自动池；显式 平台/模型 仍可用。
+        self.assertEqual({p for p, _ in pool}, {p for p, _ in ROUTES} - {"loomy"})
+
+    def test_logged_filter(self):
+        pool = filter_routes(ROUTES, "plain", {"workbuddy", "traework"})
+        self.assertEqual({p for p, _ in pool}, {"workbuddy", "traework"})
+
+
+class StickyTests(unittest.TestCase):
+    def test_same_session_stable_across_pools(self):
+        r1 = get_sticky_router(filter_routes(ROUTES, "plain", None))
+        r2 = get_sticky_router(filter_routes(ROUTES, "tools", None))
+        p1 = r1.pick("s1", None)
+        p2 = r2.pick("s1", None)
+        self.assertEqual(p1, r1.pick("s1", None))
+        self.assertEqual(p2, r2.pick("s1", None))
+        self.assertIn(p2[0], ("workbuddy", "xiaohuanxiong"))
+
+
+class MiscTests(unittest.TestCase):
+    def test_queue_signal_migrates(self):
+        self.assertTrue(should_migrate({"error": {"message": "isQueued 10605 RESOURCE_LIMIT"}}))
+        self.assertFalse(should_migrate({"error": {"message": "invalid api key"}}))
+
+    def test_transient_upstream_error_migrates(self):
+        # 小浣熊 500/超时是暂时故障，必须换渠道，否则客户端对话直接中断。
+        for msg in ("HTTP 500 upstream error", "bad gateway 502", "timed out",
+                    "connection reset", "upstream_error"):
+            self.assertTrue(should_migrate({"error": {"type": "upstream_error", "message": msg}}), msg)
+
+    def test_auth_error_does_not_migrate(self):
+        self.assertFalse(should_migrate({"error": {"type": "invalid_request", "message": "unauthorized"}}))
+
+    def test_session_hash_first_user_anchor_stable_across_turns(self):
+        turn1 = {"messages": [{"role": "user", "content": "anchor question"}]}
+        turn2 = {"messages": [{"role": "user", "content": "anchor question"},
+                              {"role": "assistant", "content": "answer"},
+                              {"role": "user", "content": "follow up"}]}
+        self.assertEqual(session_hash(turn1), session_hash(turn2))
+
+    def test_session_hash_first_user_anchor_differs_by_conversation(self):
+        a = {"messages": [{"role": "user", "content": "topic A"},
+                          {"role": "assistant", "content": "x"},
+                          {"role": "user", "content": "same follow"}]}
+        b = {"messages": [{"role": "user", "content": "topic B"},
+                          {"role": "assistant", "content": "x"},
+                          {"role": "user", "content": "same follow"}]}
+        self.assertNotEqual(session_hash(a), session_hash(b))
+
+    def test_session_hash_header_overrides_anchor(self):
+        payload = {"messages": [{"role": "user", "content": "anchor"}]}
+        self.assertNotEqual(session_hash(payload, "s1"), session_hash(payload, "s2"))
+        self.assertEqual(session_hash(payload, "s1"), session_hash(payload, "s1"))
+
+
+if __name__ == "__main__":
+    unittest.main()

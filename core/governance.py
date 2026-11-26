@@ -15,8 +15,9 @@ import hashlib
 import re
 import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 from .adapter import DATA_DIR, read_json, write_json
 from .models import Account
@@ -229,3 +230,69 @@ class Governance:
 
 
 GOVERNANCE = Governance()
+
+
+class RateGate:
+    """每账号并发 1 + 最小调用间隔；有界等待，超时 fail-open 放行。
+
+    参考 qoder2api-hub risk-control-and-queueing：突发并发会放大上游排队概率，
+    默认串行 + 400ms 间隔能显著降低触发率；但绝不无限等待阻塞请求。
+    """
+
+    MAX_KEYS = 200
+    IDLE_TTL_SEC = 3600
+
+    def __init__(self, min_interval_ms: int = 400, max_wait_s: float = 8.0) -> None:
+        self.min_interval = min_interval_ms / 1000.0
+        self.max_wait = max_wait_s
+        self._locks: dict[str, threading.Lock] = {}
+        self._last: dict[str, float] = {}
+        self._touched: dict[str, float] = {}
+        self._guard = threading.Lock()
+
+    def _prune(self) -> None:
+        """在 _guard 内调用：清理长期未用的账号锁，避免 uid 漂移导致内存增长。"""
+        now = time.monotonic()
+        idle = [k for k, t in self._touched.items() if now - t > self.IDLE_TTL_SEC]
+        for k in idle:
+            self._locks.pop(k, None)
+            self._last.pop(k, None)
+            self._touched.pop(k, None)
+        if len(self._locks) > self.MAX_KEYS:
+            for k in sorted(self._touched, key=self._touched.get)[:len(self._locks) - self.MAX_KEYS]:
+                self._locks.pop(k, None)
+                self._last.pop(k, None)
+                self._touched.pop(k, None)
+
+    def _key(self, platform: str, uid: str) -> str:
+        return f"{platform}:{uid}"
+
+    @contextmanager
+    def slot(self, platform: str, uid: str) -> Iterator[bool]:
+        """占用一个账号槽位：锁覆盖整个上游调用，退出时释放。
+
+        用法：`with RATE_GATE.slot(p, uid): result = adapter.chat(...)`。
+        拿不到锁/等待超时时 fail-open，仍 yield False 放行（不永久阻塞请求）。
+        """
+        key = self._key(platform, uid)
+        with self._guard:
+            self._prune()
+            lock = self._locks.setdefault(key, threading.Lock())
+            self._touched[key] = time.monotonic()
+        acquired = lock.acquire(timeout=self.max_wait)
+        try:
+            if acquired:
+                with self._guard:
+                    last = self._last.get(key, 0.0)
+                wait = self.min_interval - (time.monotonic() - last)
+                if wait > 0:
+                    time.sleep(min(wait, self.max_wait))
+                with self._guard:
+                    self._last[key] = time.monotonic()  # 在持锁期间更新，严格保证间隔
+            yield acquired
+        finally:
+            if acquired:
+                lock.release()
+
+
+RATE_GATE = RateGate()

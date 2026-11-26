@@ -14,7 +14,7 @@ from typing import Any
 
 from . import workbuddy_data as wd
 from .adapter import DATA_DIR, PlatformAdapter, read_json, write_json
-from .governance import GOVERNANCE, parse_retry_ms
+from .governance import GOVERNANCE, RATE_GATE, parse_retry_ms
 from .models import Account, Credits, SigninResult, account_to_dict, credits_to_dict
 
 TZ_CN = timezone(timedelta(hours=8))
@@ -147,6 +147,63 @@ class HubService:
             return {"today": 0.0, "last7": 0.0, "last30": 0.0,
                     "note": f"用量统计读取失败：{str(e)[:100]}", "ok": False}
 
+    def platform_usage(self) -> dict[str, Any]:
+        """从 route-log 聚合各平台 token/credit 用量（非 WorkBuddy 也可见）。"""
+        from .auto_route import LOG_FILE
+        per: dict[str, dict[str, Any]] = {}
+        seen: set[tuple[Any, ...]] = set()
+        try:
+            for log_path in (LOG_FILE, Path(f"{LOG_FILE}.1"), Path(f"{LOG_FILE}.2")):
+                if not log_path.exists():
+                    continue
+                for line in log_path.read_text(encoding="utf-8", errors="replace").splitlines():
+                    try:
+                        r = json.loads(line)
+                    except ValueError:
+                        continue
+                    if not r.get("ok"):
+                        continue
+                    # 轮转临界点同一条可能出现在两份文件，按内容指纹去重。
+                    fingerprint = (r.get("ts"), r.get("session"), r.get("platform"),
+                                   r.get("model"), r.get("reason"))
+                    if fingerprint in seen:
+                        continue
+                    seen.add(fingerprint)
+                    p = r.get("platform") or "?"
+                    slot = per.setdefault(p, {"calls": 0, "in": 0, "out": 0, "credit": 0.0, "by_day": {}})
+                    slot["calls"] += 1
+                    tin = int(r.get("in") or 0)
+                    tout = int(r.get("out") or 0)
+                    credit = float(r.get("credit") or 0)
+                    slot["in"] += tin
+                    slot["out"] += tout
+                    slot["credit"] += credit
+                    day = str(r.get("ts") or "")[:10]
+                    if day:
+                        dslot = slot["by_day"].setdefault(day, {"calls": 0, "in": 0, "out": 0})
+                        dslot["calls"] += 1
+                        dslot["in"] += tin
+                        dslot["out"] += tout
+        except OSError:
+            pass
+        # 按今日/7天/30天汇总（UTC+8 本地日期）
+        today = datetime.now(TZ_CN).date()
+        windows = {"today": 1, "last7": 7, "last30": 30}
+        summary = {}
+        for label, days in windows.items():
+            agg = {"calls": 0, "in": 0, "out": 0}
+            for slot in per.values():
+                for day, d in slot.get("by_day", {}).items():
+                    try:
+                        delta = (today - datetime.strptime(day, "%Y-%m-%d").date()).days
+                    except ValueError:
+                        continue
+                    if 0 <= delta < days:
+                        for k in agg:
+                            agg[k] += d[k]
+            summary[label] = agg
+        return {"platforms": per, "window": summary, "ok": True}
+
     @staticmethod
     def _within(day: str, days: int) -> bool:
         try:
@@ -276,7 +333,16 @@ class HubService:
                 result: dict[str, Any] = {"error": {
                     "message": f"上游限流中，{wait}", "type": "rate_limit_error"}}
             else:
-                result = adapter.chat(acct, model, payload)
+                with RATE_GATE.slot(platform, acct.uid):
+                    result = adapter.chat(acct, model, payload)
+                # 排队信号：按 retryAfterSeconds 有界等待后同账号重试一次（最多 6s，超时 fail-open 交给迁移）。
+                err_msg_now = str((result.get("error") or {}).get("message") or "")
+                if "isqueued" in err_msg_now.lower() or "10605" in err_msg_now or "排队" in err_msg_now:
+                    wait_ms = parse_retry_ms(err_msg_now)
+                    if wait_ms and wait_ms <= 6000:
+                        time.sleep(wait_ms / 1000.0)
+                        with RATE_GATE.slot(platform, acct.uid):  # 重试也要遵守并发闸门
+                            result = adapter.chat(acct, model, payload)
             limited, err_msg = self._is_rate_limited(result)
             if "error" not in result:
                 GOVERNANCE.note_success(platform, acct.uid)

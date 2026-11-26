@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sys
 import time
 import uuid
@@ -185,24 +186,59 @@ def _parse_json_chat(raw: str) -> tuple[str, dict[str, Any]]:
     return str(content), usage
 
 
+def _queue_retry_seconds(raw: str) -> int | None:
+    """从 Qoder 排队响应里提取 retryAfterSeconds（秒）。"""
+    m = re.search(r"retryAfterSeconds\\*?\"\s*:\s*\"?(\d+)", raw)
+    return int(m.group(1)) if m else None
+
+
+def _is_queue_response(raw: str) -> bool:
+    """Qoder 排队响应：HTTP 200 + body 内 10605/isQueued/RESOURCE_LIMIT。"""
+    if "isQueued" not in raw and "RESOURCE_LIMIT" not in raw and "10605" not in raw:
+        return False
+    try:
+        d = json.loads(raw[5:].strip()) if raw.lstrip().startswith("data:") else json.loads(raw)
+    except (ValueError, IndexError):
+        return False
+    if not isinstance(d, dict):
+        return False
+    body = d.get("body")
+    if isinstance(body, str):
+        try:
+            body = json.loads(body)
+        except ValueError:
+            return False
+    text = json.dumps(body, ensure_ascii=False) if body else json.dumps(d, ensure_ascii=False)
+    return ("isQueued" in text and "true" in text.lower()) or "10605" in text or "RESOURCE_LIMIT" in text
+
+
 def _collect_sse(raw: str, *, trae: bool = False) -> tuple[str, dict[str, Any]]:
     """把各家 SSE 流转成 (正文, usage)。兼容 Qoder body / Trae response / 标准 delta。"""
     parts: list[str] = []
     usage: dict[str, Any] = {}
-    tool_acc: dict[int, dict[str, Any]] = {}
+    tool_acc: dict[str, dict[str, Any]] = {}
+    tool_order: list[str] = []
 
     def acc_tools(delta: dict[str, Any]) -> None:
         for tc in delta.get("tool_calls") or []:
             if not isinstance(tc, dict):
                 continue
-            idx = int(tc.get("index") or 0)
-            slot = tool_acc.setdefault(idx, {"id": "", "name": "", "args": ""})
-            if tc.get("id"):
-                slot["id"] = tc["id"]
+            # 优先按 tool_call id 隔离；无 id 时回退 index，避免并行调用串进同一槽。
+            tid = str(tc.get("id") or "") or f"idx:{int(tc.get('index') or 0)}"
+            if tid not in tool_acc:
+                tool_acc[tid] = {"id": str(tc.get("id") or ""), "name": "", "args": ""}
+                tool_order.append(tid)
+            slot = tool_acc[tid]
             fn = tc.get("function") or {}
             if isinstance(fn, dict):
-                if fn.get("name"):
-                    slot["name"] += fn["name"]
+                name = fn.get("name") or ""
+                if name:
+                    cur = slot["name"]
+                    # 相同/重复完整名跳过；真正的分片（cur 是 name 的前缀）才累加。
+                    if not cur:
+                        slot["name"] = name
+                    elif name != cur and name.startswith(cur):
+                        slot["name"] = name
                 if fn.get("arguments"):
                     slot["args"] += fn["arguments"]
 
@@ -268,9 +304,9 @@ def _collect_sse(raw: str, *, trae: bool = False) -> tuple[str, dict[str, Any]]:
     if tool_acc:
         usage = dict(usage)
         usage["__tool_calls__"] = [
-            {"id": s["id"] or f"call_{uuid.uuid4().hex[:10]}", "type": "function",
-             "function": {"name": s["name"], "arguments": s["args"] or "{}"}}
-            for s in (tool_acc[i] for i in sorted(tool_acc)) if s["name"]
+            {"id": tool_acc[tid]["id"] or f"call_{uuid.uuid4().hex[:10]}", "type": "function",
+             "function": {"name": tool_acc[tid]["name"], "arguments": tool_acc[tid]["args"] or "{}"}}
+            for tid in tool_order if tool_acc[tid]["name"]
         ]
     return "".join(parts), usage
 
@@ -353,6 +389,10 @@ def chat(platform: str, model: str, payload: dict[str, Any]) -> dict[str, Any]:
             headers = pm._cosy_auth(sess, url, encoded.decode("ascii"))
             headers["Accept"] = "text/event-stream"
             st, text = pc._post_raw(url, headers, encoded)
+            if _is_queue_response(text):
+                retry = _queue_retry_seconds(text)
+                hint = f' "retryAfter":{retry}' if retry else ""
+                raise RuntimeError(f"qoder 上游排队（10605/isQueued），可迁移到其他平台{hint}")
             content, usage = _collect_sse(text)
         elif platform == "qwenwork":
             sess = pm.qwenwork_session()
@@ -445,6 +485,92 @@ def chat(platform: str, model: str, payload: dict[str, Any]) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------- 额度查询
+def stream_chat_traework(model: str, payload: dict[str, Any]) -> Any:
+    """Trae 真流式：逐行 yield 标准 OpenAI chunk（从 output.response 转换）。"""
+    from urllib.request import Request, urlopen
+    sess = pm.traework_session()
+    key = VERIFIED_MODELS["traework"].get(model, model)
+    headers = {
+        "Content-Type": "application/json", "Accept": "text/event-stream",
+        "Authorization": f"Cloud-IDE-JWT {sess['token']}",
+        "X-Cloudide-Token": sess["token"], "X-Ide-Token": sess["token"],
+        "X-App-Id": "6eefa01c-1036-4c7e-9ca5-d891f63bfcd8", "X-App-Version": "default",
+        "X-Ide-Version": "0.1.56", "X-Ide-Version-Code": "20260820",
+        "X-App-Version-Code": "20260820", "X-Ide-Version-Type": "stable",
+        "X-Device-Type": "windows", "Request-Traffic-Type": "prod",
+        "User-Agent": "TRAE-SOLO-CN/0.1.56",
+    }
+    if sess.get("device_id"):
+        headers["x-device-id"] = sess["device_id"]
+    body = pc._trae_body(key)
+    body["max_tokens"] = payload.get("max_tokens") or 4096
+    # Trae 要求 content 为 [{type:text,text:...}] 结构，普通字符串会 400。
+    msgs = payload.get("messages") or []
+    body["messages"] = [{"role": "user", "content": [{"type": "text", "text":
+        m.get("content") if isinstance(m.get("content"), str) else ""}]}
+        for m in msgs if isinstance(m, dict) and m.get("role") == "user"] or         [{"role": "user", "content": [{"type": "text", "text": "hi"}]}]
+    raw = json.dumps(body, ensure_ascii=False).encode()
+    req = Request("https://trae-api-cn.mchost.guru/api/agent/v3/llm_utils_chat",
+                  data=raw, headers=headers, method="POST")
+    with urlopen(req, timeout=120) as res:
+        event = ""
+        for line in res:
+            text = line.decode("utf-8", "replace").strip()
+            if text.startswith("event:"):
+                event = text[6:].strip()
+                continue
+            if not text.startswith("data:") or event != "output":
+                continue
+            d = text[5:].strip()
+            try:
+                obj = json.loads(d)
+            except ValueError:
+                continue
+            if not isinstance(obj, dict):
+                continue
+            piece = obj.get("response") or ""
+            if not piece:
+                continue
+            yield {"choices": [{"delta": {"content": piece}}]}
+
+
+def stream_chat_xiaohuanxiong(model: str, payload: dict[str, Any]) -> Any:
+    """小浣熊真流式：逐行 yield OpenAI chunk dict。仅纯文本（无 tools）使用。
+
+    与 chat() 共用登录态/模型映射；失败时抛异常，由调用方回退到聚合路径。
+    """
+    from urllib.request import Request, urlopen
+    sess = pm.xhx_session()
+    headers = {
+        "Accept": "text/event-stream", "Content-Type": "application/json",
+        "Origin": "https://xiaohuanxiong.com", "Referer": "https://xiaohuanxiong.com/",
+        "User-Agent": "office-raccoon/1.0.0", "X-Client-Platform": "desktop-windows",
+        "X-Client-Version": "v1.0.0", "X-Raccoon-Language": "zh",
+        "Authorization": f"Bearer {sess['token']}",
+    }
+    key = VERIFIED_MODELS["xiaohuanxiong"].get(model, model)
+    body = {"model": key, "messages": payload.get("messages") or [],
+            "max_tokens": payload.get("max_tokens") or 4096, "stream": True}
+    raw = json.dumps(body, ensure_ascii=False).encode()
+    req = Request("https://xiaohuanxiong.com/api/web/llm/v2/chat/completions", data=raw,
+                  headers=headers, method="POST")
+    with urlopen(req, timeout=120) as res:
+        for line in res:
+            text = line.decode("utf-8", "replace").strip()
+            if not text.startswith("data:"):
+                continue
+            d = text[5:].strip()
+            if not d or d == "[DONE]":
+                continue
+            try:
+                chunk = json.loads(d)
+            except ValueError:
+                continue
+            if isinstance(chunk, dict):
+                yield chunk
+
+
+
 def credits(platform: str) -> dict[str, Any]:
     """读余额。返回 {ok, remain, total, detail}；无明确余额接口的平台如实说明。"""
     try:

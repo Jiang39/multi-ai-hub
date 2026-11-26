@@ -6,22 +6,86 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import threading
-from typing import Iterable
+import time
+from pathlib import Path
+from typing import Any, Iterable
+
+from .adapter import ROOT
+
+STICKY_TTL_SEC = 2 * 3600      # 会话粘滞记忆有效期，超时后重新哈希选路
+STICKY_MAX_ENTRIES = 5000      # 上限，超出淘汰最久未访问的条目
+MAX_ROUTER_INSTANCES = 64      # 全局 router 实例上限，防止配置频繁变化时无限增长
+STICKY_FILE = ROOT / "data" / "sticky.json"
+_SAVE_INTERVAL_SEC = 30.0
 
 
 _STICKY_ROUTERS: dict[tuple[tuple[str, str], ...], "StickyRouter"] = {}
+_ROUTER_LAST_USED: dict[tuple[tuple[str, str], ...], float] = {}
 _STICKY_LOCK = threading.Lock()
 
+
+
+def _load_sticky() -> dict[str, list[Any]]:
+    """加载持久化 sticky：{cache_key: [platform, model, saved_wall_clock]}。"""
+    try:
+        if STICKY_FILE.exists():
+            d = json.loads(STICKY_FILE.read_text(encoding="utf-8"))
+            if isinstance(d, dict):
+                return {str(k): v for k, v in d.items()
+                        if isinstance(v, list) and len(v) == 3}
+    except (OSError, ValueError):
+        pass
+    return {}
+
+
+def _save_sticky() -> None:
+    """把所有 router 的 sticky 合并写盘；失败静默降级。"""
+    try:
+        merged: dict[str, list[Any]] = {}
+        now = time.time()
+        with _STICKY_LOCK:
+            routers = list(_STICKY_ROUTERS.values())
+        for r in routers:
+            with r._lock:
+                for key, (route, _) in r._sticky.items():
+                    merged[key] = [route[0], route[1], now]
+        STICKY_FILE.parent.mkdir(parents=True, exist_ok=True)
+        tmp = STICKY_FILE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(merged, ensure_ascii=False), encoding="utf-8")
+        tmp.replace(STICKY_FILE)
+    except (OSError, ValueError):
+        pass
+
+
+_PERSISTED_STICKY = _load_sticky()
+
+
+def _save_loop() -> None:
+    """后台定时写盘：每 30s 一次，避免在请求锁内写文件。"""
+    while True:
+        time.sleep(_SAVE_INTERVAL_SEC)
+        _save_sticky()
+
+
+threading.Thread(target=_save_loop, name="sticky-save", daemon=True).start()
 
 def get_sticky_router(routes: Iterable[tuple[str, str]]) -> "StickyRouter":
     """按 routes 复用同一个 StickyRouter 实例，保证进程内跨请求记住会话渠道。"""
     key = tuple(routes)
     with _STICKY_LOCK:
+        now = time.monotonic()
         router = _STICKY_ROUTERS.get(key)
         if router is None:
+            if len(_STICKY_ROUTERS) >= MAX_ROUTER_INSTANCES:
+                # LRU：淘汰最久未使用的路由池，避免挤掉热门会话的 sticky 记忆。
+                oldest = min(_ROUTER_LAST_USED, key=_ROUTER_LAST_USED.get)
+                _STICKY_ROUTERS.pop(oldest, None)
+                _ROUTER_LAST_USED.pop(oldest, None)
             router = StickyRouter(key)
             _STICKY_ROUTERS[key] = router
+        _ROUTER_LAST_USED[key] = now
         return router
 
 
@@ -30,8 +94,25 @@ class StickyRouter:
 
     def __init__(self, routes: Iterable[tuple[str, str]]) -> None:
         self.routes = tuple(routes)
-        self._sticky: dict[str, tuple[str, str]] = {}
+        self._sticky: dict[str, tuple[tuple[str, str], float]] = {}  # key -> (route, last_access)
         self._lock = threading.Lock()
+        # 加载本路由池的持久化条目（cache_key 含 routes，天然隔离）
+        prefix = f"|{self.routes}"
+        for key, val in _PERSISTED_STICKY.items():
+            if key.endswith(prefix) and val[0] in {r[0] for r in self.routes}:
+                self._sticky[key] = ((val[0], val[1]), time.monotonic())
+        self._dirty = False
+
+    def _evict_if_needed(self) -> None:
+        """在锁内调用：淘汰过期 + 超限条目，避免长期运行内存增长。"""
+        now = time.monotonic()
+        expired = [k for k, (_, t) in self._sticky.items() if now - t > STICKY_TTL_SEC]
+        for k in expired:
+            self._sticky.pop(k, None)
+        if len(self._sticky) > STICKY_MAX_ENTRIES:
+            oldest = sorted(self._sticky.items(), key=lambda kv: kv[1][1])[:len(self._sticky) - STICKY_MAX_ENTRIES]
+            for k, _ in oldest:
+                self._sticky.pop(k, None)
 
     def _candidates(self, logged: set[str] | None) -> list[tuple[str, str]]:
         if not logged:
@@ -45,12 +126,15 @@ class StickyRouter:
             return "", ""
         cache_key = f"{session_key}|{self.routes}"
         with self._lock:
-            sticky = self._sticky.get(cache_key)
-            if sticky and sticky in candidates:
-                return sticky
+            self._evict_if_needed()
+            entry = self._sticky.get(cache_key)
+            if entry and entry[0] in candidates:
+                self._sticky[cache_key] = (entry[0], time.monotonic())
+                return entry[0]
             digest = hashlib.sha256(cache_key.encode("utf-8")).digest()
             chosen = candidates[int.from_bytes(digest[:8], "big") % len(candidates)]
-            self._sticky[cache_key] = chosen
+            self._sticky[cache_key] = (chosen, time.monotonic())
+            self._dirty = True
             return chosen
 
     def advance(self, session_key: str, logged: set[str] | None = None) -> tuple[str, str]:
@@ -60,13 +144,18 @@ class StickyRouter:
             return "", ""
         cache_key = f"{session_key}|{self.routes}"
         with self._lock:
-            cur = self._sticky.get(cache_key)
-            if cur is None:
-                return self.pick(session_key, logged)
+            self._evict_if_needed()
+            entry = self._sticky.get(cache_key)
+            if entry is None:
+                digest = hashlib.sha256(cache_key.encode("utf-8")).digest()
+                cur = candidates[int.from_bytes(digest[:8], "big") % len(candidates)]
+            else:
+                cur = entry[0]
             try:
                 idx = candidates.index(cur)
             except ValueError:
                 idx = -1
             nxt = candidates[(idx + 1) % len(candidates)]
-            self._sticky[cache_key] = nxt
+            self._sticky[cache_key] = (nxt, time.monotonic())
+            self._dirty = True
             return nxt

@@ -9,7 +9,8 @@
 - **统一网关**（默认 `127.0.0.1:8899`）：
   - Anthropic `/v1/messages`（原生协议，含流式、工具调用）
   - OpenAI `/v1/chat/completions`
-  - `平台/模型` 前缀路由到指定平台；无前缀走 WorkBuddy 原生协议
+  - `平台/模型` 前缀路由到指定平台；无前缀按能力分级 + 会话 sticky 自动路由（工具请求只在支持工具的平台池里选）
+  - 自动路由按请求特征分流：工具/工具历史/图片 → 工具能力池；纯文本 → 已验证可用的平台池（默认不含 Loomy）；失败/排队自动迁移并记住新渠道
 - **账号池治理**：sticky 哈希选号、账号级 + 模型级双层冷却、429 自动换号、连续失败临时停用、prompt 缓存命中统计
 - **网关日志按大小轮转 + 定时清理**（5MB / 3 份 / 14 天）
 
@@ -150,9 +151,24 @@ python hub.py probe --platform loomy
 
 直接执行 `serve`/`gateway` 时若端口已被占用，会给出占用 PID 与换端口提示，而不是抛底层异常。
 
+## 自动路由开关与日志
+
+无 `平台/模型` 前缀时，网关按能力分级 + 会话 sticky 自动选择渠道；工具请求只进工具能力池，
+纯文本进已验证可用的平台池；同一会话固定渠道以保留上游 prompt 缓存，遇到限流/排队/空内容才迁移并记住新渠道。
+显式 `平台/模型` 前缀始终优先，不受自动路由影响。
+
+- 关闭方式：设置环境变量 `AUTO_ROUTE=0`，或新建 `config/auto-route.json` 写入 `{"enabled": false}`；关闭后所有无前缀请求回到 WorkBuddy。
+- 会话键优先级：`x-hub-session` 头 > `metadata.conversation_id` > 第一条用户消息 anchor（同一对话跨轮稳定，保住 prompt 缓存）。
+- 能力池可配置：`config/auto-route.json` 的 `toolCapable` / `plainCapable` 可覆盖默认平台池（见 `config/auto-route.example.json`）。
+- 默认纯文本池：WorkBuddy / 小浣熊 / Trae / QwenWork / Qoder（Loomy 实测超时/空内容，默认不在池；显式 `loomy/模型` 仍可用）。
+- 某渠道对特定模型偶发空内容/限流/5xx 时，同一次请求内自动迁移到下一渠道；迁移原因记为 `fallback`，可在面板"路由观测"查看。
+- 并发治理：每账号并发 1 + 400ms 最小间隔；Qoder 排队按 `retryAfterSeconds` 有界等待后重试，超时迁移。
+- 真流式（实验）：`config/auto-route.json` 设 `"streamMode": "native"` 后，小浣熊 / Trae 纯文本请求启用逐 token SSE；默认关闭，走已验证的聚合包装路径。
+- 路由日志：`data/route-log.jsonl`（5MB 轮转，保留 3 份），每条只记录时间、端点、会话哈希前缀、平台、模型、原因、结果、错误类型与 token 用量，不记录 prompt 或凭据。
+
 ## 已知限制
 
-- 新平台（非 WorkBuddy）经 Anthropic 端点以**非流式聚合**返回，未实现逐 token SSE。
+- 非 WorkBuddy 平台默认以**非流式聚合**包装成 SSE；实验开关 `streamMode: "native"` 可对小浣熊 / Trae 纯文本启用逐 token SSE，其它平台仍为聚合。
 - COSY 系平台（Qoder / QwenWork）是否接受 OpenAI tools 字段未逐一实测；小浣熊 / Loomy 的工具调用已验证。
 - 协议依赖具体客户端版本，客户端升级后可能需要更新 `protocols.py` 中的版本头与签名参数。
 - 签到由 `hub.py checkin` 与计划任务调度，WorkBuddy 另有独立签到脚本；两者都幂等。
