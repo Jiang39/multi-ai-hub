@@ -328,6 +328,12 @@ def _openai_response(model: str, text: str, usage: dict[str, Any]) -> dict[str, 
     }
     if cached:
         out_usage["prompt_tokens_details"] = {"cached_tokens": cached}
+    # 尽力采集 credit：各平台字段名不一，能拿到就透传给成本统计；拿不到就是 0。
+    for key in ("credit", "credits", "cost", "points"):
+        v = usage.get(key)
+        if isinstance(v, (int, float)):
+            out_usage["credit"] = float(v)
+            break
     return {
         "id": f"chatcmpl-{uuid.uuid4().hex[:12]}", "object": "chat.completion",
         "created": int(time.time()), "model": model,

@@ -632,6 +632,10 @@ PAGE = r"""<!DOCTYPE html>
       <div class="panel-head"><span class="panel-title">路由观测</span><span class="panel-note" id="route-meta">成功率 / 最近50</span></div>
       <div id="route-stats" class="dim" style="padding:14px">加载中…</div>
     </div>
+    <div class="panel" style="margin-top:14px">
+      <div class="panel-head"><span class="panel-title">并发状态</span><span class="panel-note">非 WorkBuddy 渠道；in_flight / waiting / limit</span></div>
+      <div id="concurrency" class="dim" style="padding:14px">加载中…</div>
+    </div>
   </div>
   </div>
 </div>
@@ -769,18 +773,29 @@ function renderRouteStats(d) {
     '<div class="panel-note" style="margin-top:10px">最近路由</div><div class="table-wrap"><table><thead><tr><th>时间</th><th>平台</th><th>原因</th><th>结果</th></tr></thead><tbody>' + recent + '</tbody></table></div>';
 }
 async function load() {
-  const [overview, models, usage, pusage, rstats] = await Promise.all([
+  const [overview, models, usage, pusage, rstats, health] = await Promise.all([
     fetch('/api/overview',{cache:'no-store'}).then(r=>r.json()),
     fetch('/api/models',{cache:'no-store'}).then(r=>r.json()),
     fetch('/api/usage',{cache:'no-store'}).then(r=>r.json()),
     fetch('/api/platform-usage',{cache:'no-store'}).then(r=>r.json()),
     fetch('/api/route-stats',{cache:'no-store'}).then(r=>r.json()),
+    fetch('/api/health',{cache:'no-store'}).then(r=>r.json()),
   ]);
   CACHE.usage = usage;
   renderCredits(overview);
   renderModelStatus(models);
   renderPlatformUsage(pusage);
   renderRouteStats(rstats);
+  renderConcurrency(health);
+}
+function renderConcurrency(d) {
+  const el = document.getElementById('concurrency');
+  const per = (d && d.rate_gate) || {};
+  const keys = Object.keys(per);
+  if (!keys.length) { el.innerHTML = '<div class="empty">暂无并发记录（WorkBuddy 走原生路径不经过此闸门）</div>'; return; }
+  el.innerHTML = '<div class="table-wrap"><table><thead><tr><th>平台</th><th class="num">in_flight</th><th class="num">waiting</th><th class="num">limit</th></tr></thead><tbody>' +
+    keys.map(k => { const v = per[k]; return `<tr><td>${k}</td><td class="num">${v.in_flight}</td><td class="num">${v.waiting}</td><td class="num">${v.parallel_limit}</td></tr>`; }).join('') +
+    '</tbody></table></div>';
 }
 load().catch(e => { document.getElementById('meta').textContent = '加载失败: ' + e; });
 setInterval(load, 10000);
@@ -881,8 +896,10 @@ class PanelHandler(LocalOnlyMixin, BaseHTTPRequestHandler):
         elif path == "/api/limits":
             self._json(read_json(LIMITS_FILE, {"limits": []}))
         elif path == "/api/health":
-            from core.governance import GOVERNANCE
-            self._json(GOVERNANCE.snapshot())
+            from core.governance import GOVERNANCE, read_gate_state
+            snap = GOVERNANCE.snapshot()
+            snap["rate_gate"] = read_gate_state()  # 读网关进程写入的共享文件
+            self._json(snap)
         elif path == "/api/aliases":
             self._json(self.svc.get_aliases())
         else:
@@ -970,8 +987,8 @@ class GatewayHandler(LocalOnlyMixin, BaseHTTPRequestHandler):
         # 统一别名 → 按能力分级 + 会话 sticky 选平台。
         # 显式前缀（workbuddy/xxx 或 平台/xxx）已在上面处理，这里只处理别名。
         model_name = payload.get("model") if isinstance(payload.get("model"), str) else ""
-        from core.auto_route import (enabled as auto_enabled, filter_routes, request_features,
-                                     route_log, session_hash, should_migrate)
+        from core.auto_route import (affinity_keys, enabled as auto_enabled, filter_routes,
+                                     request_features, route_log, session_hash, should_migrate)
         from core.route_policy import get_sticky_router
         shash = session_hash(payload, self.headers.get("x-hub-session"))
         feature = request_features(payload)
@@ -986,8 +1003,9 @@ class GatewayHandler(LocalOnlyMixin, BaseHTTPRequestHandler):
             logged = self._logged_platforms()
             routes = filter_routes(base_routes, feature, logged)
             if routes:
+                aff = affinity_keys(payload, self.headers.get("x-hub-session"))
                 router = get_sticky_router(routes)
-                picked = router.pick(shash, logged)
+                picked = router.pick(aff, logged)
         if picked and picked[0] != "workbuddy":
             # 真流式：仅小浣熊 + 纯文本 + stream:true + 开关开启；失败自动回退聚合路径。
             if (payload.get("stream") is True and picked and picked[0] in ("xiaohuanxiong", "traework")
@@ -1009,8 +1027,9 @@ class GatewayHandler(LocalOnlyMixin, BaseHTTPRequestHandler):
                 for t in (payload.get("tools") or []) if isinstance(t, dict) and isinstance(t.get("name"), str)]
             if tools:
                 oa_payload["tools"] = tools
+            aff = affinity_keys(payload, self.headers.get("x-hub-session"))
             result = self._auto_chat(oa_payload, model_name, preferred, shash, "anthropic",
-                                     first_route=picked)
+                                     first_route=picked, aff_keys=aff)
             err = result.get("error") or {}
             if "error" in result:
                 self._json({"type": "error", "error": {"type": "api_error",
@@ -1187,14 +1206,16 @@ class GatewayHandler(LocalOnlyMixin, BaseHTTPRequestHandler):
 
 
     def _auto_chat(self, payload: dict[str, Any], model: str, preferred: str | None,
-                   shash: str, endpoint: str, *, first_route: tuple[str, str] | None = None
+                   shash: str, endpoint: str, *, first_route: tuple[str, str] | None = None,
+                   aff_keys: list[str] | None = None
                    ) -> dict[str, Any]:
         """按能力分级 + 会话 sticky 路由（OpenAI 端点）。
 
         first_route 用于 Anthropic 端点已选好平台的场景（避免二次选择）。
+        aff_keys 由调用方算好，保证 pick/advance 全程用同一套亲和键。
         """
-        from core.auto_route import (enabled as auto_enabled, filter_routes, request_features,
-                                     route_log, should_migrate)
+        from core.auto_route import (affinity_keys, enabled as auto_enabled, filter_routes,
+                                     has_large_image, request_features, route_log, should_migrate)
         from core.route_policy import get_sticky_router
 
         feature = request_features(payload)
@@ -1227,7 +1248,9 @@ class GatewayHandler(LocalOnlyMixin, BaseHTTPRequestHandler):
                 break
             if "error" in result and not should_migrate(result):
                 break  # 参数/认证错误，换平台无意义
-            pid, mid = router.advance(shash, logged)
+            if has_large_image(payload):
+                break  # 大图片重试会重复传输，且容易再次超限；直接把错误返回给客户端
+            pid, mid = router.advance(keys, logged)
             reason = "fallback"  # 之后的尝试记为失败迁移，便于观测
         return result
 

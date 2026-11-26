@@ -160,8 +160,11 @@ def _first_user_text(messages: Any) -> str:
     return ""
 
 
+MAX_PREFIX_KEYS = 16  # 参考 qoder2api-hub 的 127 前缀，自用规模降到 16 足够
+
+
 def session_hash(payload: dict[str, Any], header_session: str | None = None) -> str:
-    """会话键：稳定 ID > 第一条 user 消息 anchor（同一对话跨轮稳定，保住 prompt 缓存）。"""
+    """会话主键：稳定 ID > 第一条 user 消息 anchor（同一对话跨轮稳定，保住 prompt 缓存）。"""
     key = ""
     if header_session:
         key = "hdr:" + header_session
@@ -179,6 +182,52 @@ def session_hash(payload: dict[str, Any], header_session: str | None = None) -> 
     return hashlib.sha256((_SESSION_SALT + "|" + key).encode("utf-8")).hexdigest()
 
 
+def _user_texts(messages: Any) -> list[str]:
+    """所有非空 user 消息文本，按出现顺序。"""
+    out: list[str] = []
+    for m in messages or []:
+        if not isinstance(m, dict) or m.get("role") != "user":
+            continue
+        c = m.get("content")
+        if isinstance(c, str):
+            text = c
+        elif isinstance(c, list):
+            text = " ".join(str(b.get("text") or "") for b in c
+                            if isinstance(b, dict) and b.get("type") == "text")
+        else:
+            text = ""
+        if text.strip():
+            out.append(text.strip())
+    return out
+
+
+def affinity_keys(payload: dict[str, Any], header_session: str | None = None) -> list[str]:
+    """会话亲和候选键（从最具体到最宽泛），借鉴 qoder2api-hub 前缀 HMAC。
+
+    - 有稳定 ID 时只有主键；
+    - 无稳定 ID 时：最长前缀 → 最短前缀 → 第一句 anchor 主键。
+    连续两轮共享至少 MAX_PREFIX_KEYS-1 个前缀键，话题突变/首句重复时也能区分会话。
+    """
+    primary = session_hash(payload, header_session)
+    if header_session:
+        return [primary]
+    meta = payload.get("metadata")
+    if isinstance(meta, dict) and any(isinstance(meta.get(k), str) and meta.get(k, "").strip()
+                                      for k in ("conversation_id", "conversationId", "user_id")):
+        return [primary]
+    texts = _user_texts(payload.get("messages"))
+    if not texts:
+        return [primary]
+    keys: list[str] = []
+    recent = texts[-MAX_PREFIX_KEYS:]
+    for k in range(len(recent), 0, -1):
+        joined = "\x1f".join(recent[-k:])  # 最近 k 条，话题突变也能精确区分
+        keys.append("pfx:" + hashlib.sha256(
+            (_SESSION_SALT + "|" + joined).encode("utf-8")).hexdigest())
+    keys.append(primary)
+    return keys
+
+
 def request_features(payload: dict[str, Any]) -> str:
     """判断请求特征，决定能力池：tools / images / plain。"""
     if isinstance(payload.get("tools"), list) and payload["tools"]:
@@ -194,6 +243,33 @@ def request_features(payload: dict[str, Any]) -> str:
                                        ("tool_result", "tool_use", "image") for b in c):
             return "tools"  # 图片也走能力强的平台（避免多模态在弱平台出错）
     return "plain"
+
+
+def has_large_image(payload: dict[str, Any], threshold: int = 2 * 1024 * 1024) -> bool:
+    """是否存在大 base64 图片。参考 Trae2api-cn：大图片失败不 fallback，避免重复传大 payload。"""
+    for m in payload.get("messages") or []:
+        if not isinstance(m, dict):
+            continue
+        c = m.get("content")
+        if not isinstance(c, list):
+            continue
+        for b in c:
+            if not isinstance(b, dict):
+                continue
+            # Anthropic 格式：{type: image, source: {data: base64}}
+            if b.get("type") == "image":
+                src = b.get("source") or {}
+                data = src.get("data") if isinstance(src, dict) else None
+                if isinstance(data, str) and len(data) > threshold:
+                    return True
+            # OpenAI 格式：{type: image_url, image_url: {url: "data:...;base64,..."}}
+            if b.get("type") == "image_url":
+                iu = b.get("image_url") or {}
+                url = iu.get("url") if isinstance(iu, dict) else None
+                if isinstance(url, str) and ";base64," in url:
+                    if len(url.split(";base64,", 1)[1]) > threshold:
+                        return True
+    return False
 
 
 def filter_routes(routes: list[tuple[str, str]], feature: str,

@@ -3,7 +3,8 @@ from __future__ import annotations
 
 import unittest
 
-from core.auto_route import filter_routes, request_features, session_hash, should_migrate
+from core.auto_route import (affinity_keys, filter_routes, has_large_image,
+                             request_features, session_hash, should_migrate)
 from core.route_policy import get_sticky_router
 
 ROUTES = [
@@ -63,6 +64,21 @@ class MiscTests(unittest.TestCase):
         for msg in ("HTTP 500 upstream error", "bad gateway 502", "timed out",
                     "connection reset", "upstream_error"):
             self.assertTrue(should_migrate({"error": {"type": "upstream_error", "message": msg}}), msg)
+
+    def test_large_image_detected(self):
+        small = {"messages": [{"role": "user", "content": [
+            {"type": "image", "source": {"data": "abc"}}]}]}
+        big = {"messages": [{"role": "user", "content": [
+            {"type": "image", "source": {"data": "x" * (2 * 1024 * 1024 + 1)}}]}]}
+        self.assertFalse(has_large_image(small))
+        self.assertTrue(has_large_image(big))
+
+    def test_affinity_keys_share_prefix_across_turns(self):
+        t1 = {"messages": [{"role": "user", "content": "anchor"}]}
+        t2 = {"messages": [{"role": "user", "content": "anchor"},
+                           {"role": "assistant", "content": "x"},
+                           {"role": "user", "content": "follow"}]}
+        self.assertTrue(set(affinity_keys(t1)) & set(affinity_keys(t2)))
 
     def test_auth_error_does_not_migrate(self):
         self.assertFalse(should_migrate({"error": {"type": "invalid_request", "message": "unauthorized"}}))

@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 import threading
 import time
@@ -248,6 +249,8 @@ class RateGate:
         self._locks: dict[str, threading.Lock] = {}
         self._last: dict[str, float] = {}
         self._touched: dict[str, float] = {}
+        self._in_flight: dict[str, int] = {}   # 当前占用槽位的请求数（并发上限 1 时为 0/1）
+        self._waiting: dict[str, int] = {}     # 正在等待锁的请求数
         self._guard = threading.Lock()
 
     def _prune(self) -> None:
@@ -279,9 +282,19 @@ class RateGate:
             self._prune()
             lock = self._locks.setdefault(key, threading.Lock())
             self._touched[key] = time.monotonic()
+        with self._guard:
+            self._waiting[key] = self._waiting.get(key, 0) + 1
         acquired = lock.acquire(timeout=self.max_wait)
+        with self._guard:
+            self._waiting[key] = max(0, self._waiting.get(key, 1) - 1)
+            if acquired:
+                self._in_flight[key] = self._in_flight.get(key, 0) + 1
         try:
             if acquired:
+                try:
+                    write_gate_state()  # 进入时立刻落盘，面板能看到 in_flight=1
+                except NameError:
+                    pass
                 with self._guard:
                     last = self._last.get(key, 0.0)
                 wait = self.min_interval - (time.monotonic() - last)
@@ -292,7 +305,58 @@ class RateGate:
             yield acquired
         finally:
             if acquired:
+                with self._guard:
+                    self._in_flight[key] = max(0, self._in_flight.get(key, 1) - 1)
                 lock.release()
+            # 状态变化时落盘，面板进程只读文件即可看到实时并发（失败静默）。
+            try:
+                write_gate_state()
+            except NameError:
+                pass
+
+
+    def snapshot(self) -> dict[str, Any]:
+        """按平台聚合并发状态（只读，供面板展示）。"""
+        with self._guard:
+            per: dict[str, Any] = {}
+            for key, n in self._in_flight.items():
+                platform = key.split(":", 1)[0]
+                slot = per.setdefault(platform, {"in_flight": 0, "waiting": 0, "accounts": 0})
+                slot["in_flight"] += n
+                slot["accounts"] += 1
+            for key, n in self._waiting.items():
+                platform = key.split(":", 1)[0]
+                per.setdefault(platform, {"in_flight": 0, "waiting": 0, "accounts": 0})["waiting"] += n
+            for slot in per.values():
+                slot["parallel_limit"] = 1
+            return per
+
+
+GATE_STATE_FILE = DATA_DIR / "gate-state.json"
+
+
+def write_gate_state() -> None:
+    """网关把并发快照写共享文件，供面板进程读取（跨进程可见）。"""
+    try:
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        tmp = GATE_STATE_FILE.with_suffix(".tmp")
+        tmp.write_text(json.dumps({"rate_gate": RATE_GATE.snapshot(),
+                                   "ts": time.time()}, ensure_ascii=False), encoding="utf-8")
+        tmp.replace(GATE_STATE_FILE)
+    except OSError:
+        pass
+
+
+def read_gate_state() -> dict[str, Any]:
+    """面板读网关写入的并发快照。"""
+    try:
+        if GATE_STATE_FILE.exists():
+            d = json.loads(GATE_STATE_FILE.read_text(encoding="utf-8"))
+            if isinstance(d, dict):
+                return d.get("rate_gate") or {}
+    except (OSError, ValueError):
+        pass
+    return {}
 
 
 RATE_GATE = RateGate()

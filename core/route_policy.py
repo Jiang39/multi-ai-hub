@@ -47,10 +47,14 @@ def _save_sticky() -> None:
         now = time.time()
         with _STICKY_LOCK:
             routers = list(_STICKY_ROUTERS.values())
+        if not routers:
+            return  # 没有 router 的进程（如面板）绝不写空文件覆盖网关数据
         for r in routers:
             with r._lock:
                 for key, (route, _) in r._sticky.items():
                     merged[key] = [route[0], route[1], now]
+        if not merged:
+            return  # router 存在但无条目时也不覆盖已有文件
         STICKY_FILE.parent.mkdir(parents=True, exist_ok=True)
         tmp = STICKY_FILE.with_suffix(".tmp")
         tmp.write_text(json.dumps(merged, ensure_ascii=False), encoding="utf-8")
@@ -124,16 +128,21 @@ class StickyRouter:
         candidates = self._candidates(logged)
         if not candidates:
             return "", ""
-        cache_key = f"{session_key}|{self.routes}"
+        # 多候选键：最具体的历史渠道优先，再退回哈希选新渠道。
+        keys = session_key if isinstance(session_key, (list, tuple)) else [session_key]
+        cache_keys = [f"{k}|{self.routes}" for k in keys]
         with self._lock:
             self._evict_if_needed()
-            entry = self._sticky.get(cache_key)
-            if entry and entry[0] in candidates:
-                self._sticky[cache_key] = (entry[0], time.monotonic())
-                return entry[0]
-            digest = hashlib.sha256(cache_key.encode("utf-8")).digest()
+            for ck in cache_keys:
+                entry = self._sticky.get(ck)
+                if entry and entry[0] in candidates:
+                    now = time.monotonic()
+                    for k in cache_keys:  # 刷新所有别名键，避免 TTL 淘汰部分记忆
+                        self._sticky[k] = (entry[0], now)
+                    return entry[0]
+            digest = hashlib.sha256(cache_keys[0].encode("utf-8")).digest()
             chosen = candidates[int.from_bytes(digest[:8], "big") % len(candidates)]
-            self._sticky[cache_key] = (chosen, time.monotonic())
+            self._sticky[cache_keys[0]] = (chosen, time.monotonic())
             self._dirty = True
             return chosen
 
@@ -142,12 +151,17 @@ class StickyRouter:
         candidates = self._candidates(logged)
         if not candidates:
             return "", ""
-        cache_key = f"{session_key}|{self.routes}"
+        keys = session_key if isinstance(session_key, (list, tuple)) else [session_key]
+        cache_keys = [f"{k}|{self.routes}" for k in keys]
         with self._lock:
             self._evict_if_needed()
-            entry = self._sticky.get(cache_key)
+            entry = None
+            for ck in cache_keys:
+                if ck in self._sticky:
+                    entry = self._sticky[ck]
+                    break
             if entry is None:
-                digest = hashlib.sha256(cache_key.encode("utf-8")).digest()
+                digest = hashlib.sha256(cache_keys[0].encode("utf-8")).digest()
                 cur = candidates[int.from_bytes(digest[:8], "big") % len(candidates)]
             else:
                 cur = entry[0]
@@ -156,6 +170,7 @@ class StickyRouter:
             except ValueError:
                 idx = -1
             nxt = candidates[(idx + 1) % len(candidates)]
-            self._sticky[cache_key] = (nxt, time.monotonic())
+            for ck in cache_keys:
+                self._sticky[ck] = (nxt, time.monotonic())  # 所有别名键统一迁移
             self._dirty = True
             return nxt

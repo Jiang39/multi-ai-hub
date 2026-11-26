@@ -158,13 +158,15 @@ python hub.py probe --platform loomy
 显式 `平台/模型` 前缀始终优先，不受自动路由影响。
 
 - 关闭方式：设置环境变量 `AUTO_ROUTE=0`，或新建 `config/auto-route.json` 写入 `{"enabled": false}`；关闭后所有无前缀请求回到 WorkBuddy。
-- 会话键优先级：`x-hub-session` 头 > `metadata.conversation_id` > 第一条用户消息 anchor（同一对话跨轮稳定，保住 prompt 缓存）。
+- 会话键优先级：`x-hub-session` 头 > `metadata.conversation_id` > 第一条用户消息 anchor；无稳定 ID 时另有最近 16 条前缀 HMAC 作为亲和候选键，跨轮稳定且话题突变可区分。
+- 会话 sticky 持久化到 `data/sticky.json`，网关重启后保留；大图片（>2MB base64）请求失败不迁移，避免重复传输。
 - 能力池可配置：`config/auto-route.json` 的 `toolCapable` / `plainCapable` 可覆盖默认平台池（见 `config/auto-route.example.json`）。
 - 默认纯文本池：WorkBuddy / 小浣熊 / Trae / QwenWork / Qoder（Loomy 实测超时/空内容，默认不在池；显式 `loomy/模型` 仍可用）。
 - 某渠道对特定模型偶发空内容/限流/5xx 时，同一次请求内自动迁移到下一渠道；迁移原因记为 `fallback`，可在面板"路由观测"查看。
 - 并发治理：每账号并发 1 + 400ms 最小间隔；Qoder 排队按 `retryAfterSeconds` 有界等待后重试，超时迁移。
 - 真流式（实验）：`config/auto-route.json` 设 `"streamMode": "native"` 后，小浣熊 / Trae 纯文本请求启用逐 token SSE；默认关闭，走已验证的聚合包装路径。
-- 路由日志：`data/route-log.jsonl`（5MB 轮转，保留 3 份），每条只记录时间、端点、会话哈希前缀、平台、模型、原因、结果、错误类型与 token 用量，不记录 prompt 或凭据。
+- 路由日志：`data/route-log.jsonl`（5MB 轮转，保留 3 份），每条只记录时间、端点、会话哈希前缀、平台、模型、原因、结果、错误类型与 token 用量，不记录 prompt 或凭据；面板支持今日/7天/30天用量窗口。
+- 面板"并发状态"显示非 WorkBuddy 渠道的 `in_flight / waiting / parallel_limit`（WorkBuddy 走原生路径不经过 RateGate）。
 
 ## 已知限制
 
