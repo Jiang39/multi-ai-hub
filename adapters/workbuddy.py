@@ -120,6 +120,18 @@ class WorkBuddyAdapter(PlatformAdapter):
         except Exception as e:
             return {"error": {"message": str(e)[:300], "type": "upstream_error"}}
 
+    def probe_health(self, uid: str) -> dict[str, Any]:
+        """鉴权探测单个账号。令牌只在此函数内读取，不进入 Account/返回值。"""
+        try:
+            from core import health_probe as hp
+            token = next((a.get("token") for a in _wb_module().load_accounts()
+                          if str(a.get("uid")) == str(uid)), None)
+            if not token:
+                return {"state": "unknown", "detail": "池中无此账号令牌"}
+            return hp.probe_account(str(uid), token)
+        except Exception as e:
+            return {"state": "unknown", "detail": str(e)[:120]}
+
     def health(self) -> tuple[bool, str]:
         accts = self.discover_accounts()
         return (True, f"已发现 {len(accts)} 个账号（原生协议层）") if accts else (False, "未发现 WorkBuddy 账号池")

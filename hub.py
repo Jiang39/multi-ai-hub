@@ -803,6 +803,7 @@ function renderCredits(data) {
         <div><div class="acct-name">${aliasOf(key,r.label||r.uid)}</div><div class="acct-uin">${r.uin||r.uid||''} <span class="plat-tag">${r.platform}</span></div></div>
         <span class="edit" title="备注名" onclick="editAlias('${key}', '${(r.label||'').replace(/'/g,"")}')">✎</span>
       </div>`;
+    if (r.health === 'revoked') return `<div class="acct">${head}<div class="err" style="margin-top:12px">登录态已吊销，请重新登录</div><div class="panel-note">本地令牌未过期不代表上游会话有效，需客户端重新登录</div></div>`;
     if (!r.ok) return `<div class="acct">${head}<div class="err" style="margin-top:12px">${r.error||'查询失败'}</div></div>`;
     const hasRemain = typeof r.remain === 'number' && isFinite(r.remain);
     const hasTotal = typeof r.total === 'number' && isFinite(r.total) && r.total > 0;

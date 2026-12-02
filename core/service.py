@@ -89,6 +89,31 @@ class HubService:
                 slot[row["key"]] = row["remain"]
         write_json(SNAPSHOT_FILE, history, backup=True)
 
+        # 登录态健康探测：余额接口的 401 代表上游会话已吊销，本地 JWT 的
+        # expires_at 看不出来。只探 WorkBuddy：其它平台没有等价鉴权读接口。
+        # 探测带 5 分钟 TTL 缓存，且未知状态不覆盖旧结论，不会放大请求。
+        try:
+            from .health_probe import probe_account
+            for r in rows:
+                if r.get("platform") != "workbuddy":
+                    continue
+                # 余额查询失败的账号恰恰最可能是吊销，不能跳过探测
+                # 令牌不离开适配器边界：这里用 discover_accounts 拿到的 uid，
+                # 由适配器内部提供探测所需的鉴权读，不在返回值里放令牌。
+                adapter = self.adapters.get("workbuddy")
+                probe = getattr(adapter, "probe_health", None)
+                if probe is None:
+                    continue
+                result = probe(str(r.get("uid") or r.get("uidFull") or ""))
+                if result and result.get("state") == "revoked":
+                    r["health"] = "revoked"
+                    r["error"] = "登录态已吊销，请重新登录"
+                    r["ok"] = False
+                else:
+                    r["health"] = result.get("state", "unknown") if result else "unknown"
+        except Exception:
+            pass
+
         return {
             "at": datetime.now(TZ_CN).strftime("%Y-%m-%d %H:%M:%S"),
             "accounts": rows,
