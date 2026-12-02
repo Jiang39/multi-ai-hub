@@ -98,11 +98,39 @@ class TestChatSyncParsing(unittest.TestCase):
         测试必须 mock 掉，否则假账号 test-uin 会出现在面板限流列表里。
         """
         self.mock_fwd.return_value = (429, "rate limited")
-        with patch.object(wn.MODEL_COOLDOWNS, "mark"):
+        # POOL.mark_limited 内部也会调 MODEL_COOLDOWNS.write()，只 mock mark 不够：
+        # 漏掉它会把假账号 test-uid 写进真实的 runtime/ratelimit.json。
+        with patch.object(wn.MODEL_COOLDOWNS, "mark"), \
+             patch.object(wn.MODEL_COOLDOWNS, "write"), \
+             patch.object(wn.POOL, "mark_limited"):
             r = wn.chat_sync("deepseek-v4.1-flash",
                              {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 8})
         self.assertIn("error", r)
         self.assertEqual(r["error"]["status"], 429)
+
+
+class ServeSuccessUsageTests(unittest.TestCase):
+    """流式响应的 usage 必须在生成器消费后仍可被调用方读到（路由日志口径）。"""
+
+    def test_meta_usage_reflects_stream_consumption(self):
+        from core import workbuddy_native as w
+        upstream = sse([
+            {"usage": {"prompt_tokens": 11, "completion_tokens": 22,
+                       "prompt_cache_hit_tokens": 3, "credit": 1.5}},
+            {"choices": [{"delta": {"content": "hi"}}]},
+        ])
+        meta = {}
+        with patch.object(w, "_log_usage"):
+            _, gen, is_stream, meta = w._serve_success(
+                upstream, "m", {"messages": [{"role": "user", "content": "hi"}]},
+                True, meta)
+            # 生成器未消费时 usage 还没值
+            self.assertEqual(meta["usage"], {})
+            list(gen)  # 消费完整条流
+        # 消费之后同一个字典已被填上真实用量
+        self.assertEqual(meta["usage"].get("prompt"), 11)
+        self.assertEqual(meta["usage"].get("completion"), 22)
+        self.assertEqual(meta["usage"].get("credit"), 1.5)
 
 
 if __name__ == "__main__":

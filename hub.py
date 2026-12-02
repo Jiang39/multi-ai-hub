@@ -849,8 +849,12 @@ function renderModelStatus(d) {
         const key = bal ? (bal.key || bal.platform+':'+bal.uid) : c.account;
         const displayName = bal ? aliasOf(key, c.name || c.account) : (c.name || c.account);
         const limited = c.state === 'limited';
+        // 账号级冷却（登录态失效/整号限流）对该账号所有模型都成立，需要和模型级区分，
+        // 否则用户会以为只有这一个模型不能用。
+        const scopeTag = limited && c.reason === 'account'
+          ? `<span class="recover" style="opacity:.75">整号停用</span>` : '';
         const badge = limited
-          ? `<span class="badge hot"><span class="dot"></span>限流中</span><span class="recover">${c.recovery || ''} 恢复</span>`
+          ? `<span class="badge hot"><span class="dot"></span>限流中</span>${scopeTag}<span class="recover">${c.recovery || ''} 恢复</span>`
           : `<span class="badge ok"><span class="dot"></span>正常</span>`;
         const model = i === 0 ? `<td rowspan="${(s.cells||[]).length}"><b>${s.model}</b><div class="panel-note" style="margin-top:4px">${free ? '免费模型 · ' : ''}429 ${s.rate429||0} 次</div></td>` : '';
         return `<tr>${model}<td>${displayName}</td><td>${badge}</td><td class="num">${remain}</td><td class="num">${used}</td></tr>`;
@@ -1253,16 +1257,23 @@ class GatewayHandler(LocalOnlyMixin, BaseHTTPRequestHandler):
             self._json({"type": "error", "error": {"type": "api_error",
                         "message": f"网关内部错误：{str(e)[:150]}"}}, 500)
             return
-        # WorkBuddy 原生路径也记一条路由日志（与其它平台口径一致）
-        try:
-            route_log(endpoint="anthropic", session_hash=shash,
-                      platform=picked[0] if picked else "workbuddy",
-                      model=str(payload.get("model") or model_name), reason=feature,
-                      ok=status < 400,
-                      error_type=str((result.get("error") or {}).get("type") or "") if isinstance(result, dict) else "",
-                      request_id=getattr(self, "_request_id", ""))
-        except Exception:
-            pass
+        # WorkBuddy 原生路径也记一条路由日志（与其它平台口径一致）。
+        # 流式时 usage 要等生成器消费完才有值，所以推迟到流结束后再记，
+        # 否则 in/out 恒为空，面板 token 统计对 WB 完全失效。
+        def _wb_route_log(ok_flag: bool = status < 400) -> None:
+            try:
+                route_log(endpoint="anthropic", session_hash=shash,
+                          platform=picked[0] if picked else "workbuddy",
+                          model=str(payload.get("model") or model_name), reason=feature,
+                          ok=ok_flag,
+                          error_type=(str((result.get("error") or {}).get("type") or "")
+                                      if isinstance(result, dict) else ""),
+                          usage=meta.get("usage") if isinstance(meta, dict) else None,
+                          request_id=getattr(self, "_request_id", ""))
+            except Exception:
+                pass
+        if not is_stream:
+            _wb_route_log()
         if is_stream:
             self.send_response(status)
             self.send_header("content-type", "text/event-stream; charset=utf-8")
@@ -1288,6 +1299,8 @@ class GatewayHandler(LocalOnlyMixin, BaseHTTPRequestHandler):
                     self.wfile.write(format_sse("message_stop", {"type": "message_stop"}).encode("utf-8"))
                 except (BrokenPipeError, ConnectionResetError):
                     pass
+            finally:
+                _wb_route_log()
         else:
             self.send_response(status)
             self.send_header("content-type", "application/json; charset=utf-8")

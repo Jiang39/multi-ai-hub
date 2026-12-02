@@ -3,13 +3,13 @@ from __future__ import annotations
 
 import unittest
 
-from core.auto_route import (affinity_keys, filter_routes, has_large_image,
-                             request_features, session_hash, should_migrate)
+from core.auto_route import (RouteConfig, affinity_keys, filter_routes,
+                             has_large_image, request_features, session_hash, should_migrate)
 from core.route_policy import get_sticky_router
 
 ROUTES = [
     ("workbuddy", "m"), ("traework", "m"), ("xiaohuanxiong", "m"),
-    ("qwenwork", "m"), ("loomy", "m"), ("qoder-intl", "m"),
+    ("qwenwork", "m"),
 ]
 
 
@@ -30,16 +30,22 @@ class FeatureTests(unittest.TestCase):
 
 class PoolTests(unittest.TestCase):
     def test_tools_pool_only_capable(self):
-        pool = filter_routes(ROUTES, "tools", {p for p, _ in ROUTES})
+        # 显式默认能力池，避免测试受运行时 config/auto-route.json 影响。
+        cfg = RouteConfig(True, frozenset({"workbuddy", "xiaohuanxiong"}),
+                          frozenset({"workbuddy", "xiaohuanxiong", "traework", "qwenwork"}), "", 0)
+        pool = filter_routes(ROUTES, "tools", {p for p, _ in ROUTES}, config=cfg)
         self.assertEqual({p for p, _ in pool}, {"workbuddy", "xiaohuanxiong"})
 
-    def test_plain_pool_excludes_unstable_loomy(self):
-        pool = filter_routes(ROUTES, "plain", {p for p, _ in ROUTES})
-        # Loomy 工具不稳定且纯文本曾实测 30s 超时，默认不进自动池；显式 平台/模型 仍可用。
-        self.assertEqual({p for p, _ in pool}, {p for p, _ in ROUTES} - {"loomy"})
+    def test_plain_pool_all(self):
+        cfg = RouteConfig(True, frozenset({"workbuddy", "xiaohuanxiong"}),
+                          frozenset({"workbuddy", "xiaohuanxiong", "traework", "qwenwork"}), "", 0)
+        pool = filter_routes(ROUTES, "plain", {p for p, _ in ROUTES}, config=cfg)
+        self.assertEqual({p for p, _ in pool}, {p for p, _ in ROUTES})
 
     def test_logged_filter(self):
-        pool = filter_routes(ROUTES, "plain", {"workbuddy", "traework"})
+        cfg = RouteConfig(True, frozenset({"workbuddy", "xiaohuanxiong"}),
+                          frozenset({"workbuddy", "xiaohuanxiong", "traework", "qwenwork"}), "", 0)
+        pool = filter_routes(ROUTES, "plain", {"workbuddy", "traework"}, config=cfg)
         self.assertEqual({p for p, _ in pool}, {"workbuddy", "traework"})
 
 

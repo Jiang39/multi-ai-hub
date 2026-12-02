@@ -71,5 +71,75 @@ class Fail429PatternTests(unittest.TestCase):
             self.assertIn(m.group(2), ("deepseek-v4.1-flash", "hy4flash-free"))
 
 
+class RouteLogUsageKeysTests(unittest.TestCase):
+    """route_log 必须同时认适配器与原生层的 usage 键名，否则 WB 的 in/out 恒为空。"""
+
+    def test_both_key_styles_recorded(self):
+        from core import auto_route as ar
+        saved = ar.LOG_FILE
+        with tempfile.TemporaryDirectory() as td:
+            try:
+                for usage, want in (
+                    ({"prompt": 100, "completion": 20, "credit": 0.5}, (100, 20, 0.5)),
+                    ({"prompt_tokens": 200, "completion_tokens": 30, "credit": 1.0}, (200, 30, 1.0)),
+                ):
+                    ar.LOG_FILE = Path(td) / "r.jsonl"
+                    ar.LOG_FILE.unlink(missing_ok=True)
+                    ar.route_log(endpoint="anthropic", session_hash="s", platform="p",
+                                 model="m", reason="r", ok=True, usage=usage)
+                    rec = json.loads(ar.LOG_FILE.read_text(encoding="utf-8").strip())
+                    self.assertEqual((rec.get("in"), rec.get("out"), rec.get("credit")), want)
+                    ar.LOG_FILE.unlink()
+            finally:
+                ar.LOG_FILE = saved
+
+
+class AccountCooldownVisibleTests(unittest.TestCase):
+    """账号级冷却必须出现在面板矩阵里，否则会显示成「正常」而网关实际不可用。"""
+
+    def test_account_level_cooldown_marks_cell_limited(self):
+        now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+        until = now_ms + 3600_000
+        local = "12-03 13:40:37"
+        pool = {  # uin -> uid，模拟两个账号
+            "330138653144": "80b4253f-6725-4f2d-b694-6c266d43f99a",
+            "330144167175": "8dffbbf3-fec2-4fa3-b504-670473bfeff0",
+        }
+        rl = {
+            # 只有账号级冷却，models 段里没有这一条（401 失效 / 单独写 accounts 的路径）
+            "accounts": {
+                "330144167175": {"until": until, "local": local,
+                                 "uid": pool["330144167175"]},
+            },
+            "models": {
+                f"330138653144|hy4flash-free": {"until": until, "local": local},
+            },
+        }
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "pool").mkdir()
+            for uin, uid in pool.items():
+                (root / "pool" / f"pool-{uid[:8]}.info").write_text(json.dumps({
+                    "account": {"uid": uid, "uin": uin, "nickname": ""},
+                    "auth": {"accessToken": "t"},
+                }), encoding="utf-8")
+            (root / "ratelimit.json").write_text(json.dumps(rl), encoding="utf-8")
+            (root / "gateway.log").write_text("", encoding="utf-8")
+            with patch.object(wd, "POOL_DIR", root), \
+                 patch.object(wd, "POOL_FILES_DIR", root / "pool"), \
+                 patch.object(wd, "RL_FILE", root / "ratelimit.json"):
+                out = wd.model_usage()
+
+        cell = next(c for c in out["modelStatus"]
+                    if c["model"] == "hy4flash-free")["cells"]
+        by_acct = {c["account"]: c for c in cell}
+        self.assertEqual(by_acct["330144167175"]["state"], "limited")
+        self.assertEqual(by_acct["330144167175"]["recovery"], local)
+        self.assertEqual(by_acct["330144167175"]["reason"], "account")
+        # models 段那条照旧生效，并标明来源是模型级
+        self.assertEqual(by_acct["330138653144"]["state"], "limited")
+        self.assertEqual(by_acct["330138653144"]["reason"], "model")
+
+
 if __name__ == "__main__":
     unittest.main()

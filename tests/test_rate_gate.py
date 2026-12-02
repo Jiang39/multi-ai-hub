@@ -35,11 +35,11 @@ class RateGateTests(unittest.TestCase):
     def test_lock_released_after_exception(self) -> None:
         gate = RateGate(min_interval_ms=0, max_wait_s=1.0)
         with self.assertRaises(ValueError):
-            with gate.slot("loomy", "u2"):
+            with gate.slot("traework", "u2"):
                 raise ValueError("boom")
         # 第二次应能立即拿到锁（未因异常死锁）
         acquired = False
-        with gate.slot("loomy", "u2") as ok:
+        with gate.slot("traework", "u2") as ok:
             acquired = ok
         self.assertTrue(acquired)
 

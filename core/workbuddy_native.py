@@ -219,7 +219,18 @@ class AccountPool:
     def token_for(self, c: Credential) -> str:
         return self.refreshed.get(c.uid, c.access_token)
 
-    def pick(self, preferred: str | None = None, session_key: str | None = None) -> Credential | None:
+    def pick(self, preferred: str | None = None, session_key: str | None = None,
+             model: str | None = None) -> Credential | None:
+        """选号。model 非空时同时避开该账号在这个模型上的冷却。
+
+        429 只记模型级冷却，账号级 is_cooling 看不到它；不传 model 的话，
+        换号会再次选中刚刚 429 的同一个账号。全部候选都不可用仍然 fail-open。
+        """
+        def blocked(c: Credential) -> bool:
+            if self.is_cooling(c.uid):
+                return True
+            return bool(model) and bool(MODEL_COOLDOWNS.limited(c.uin or c.uid, model or ""))
+
         with self.lock:
             self._scan()
             lst = self.credentials
@@ -233,18 +244,18 @@ class AccountPool:
                         return c
             if cfg.get("stickyRouting") and session_key:
                 want = lst[int.from_bytes(hashlib.sha256(session_key.encode()).digest()[:8], "big") % len(lst)]
-                if not self.is_cooling(want.uid):
+                if not blocked(want):
                     return want
                 start = lst.index(want)
                 for i in range(1, len(lst)):
                     cand = lst[(start + i) % len(lst)]
-                    if not self.is_cooling(cand.uid):
+                    if not blocked(cand):
                         return cand
                 return want
             for _ in range(len(lst)):
                 cand = lst[self.cursor % len(lst)]
                 self.cursor = (self.cursor + 1) % len(lst)
-                if not self.is_cooling(cand.uid):
+                if not blocked(cand):
                     return cand
             return lst[self.cursor % len(lst)]
 
@@ -291,24 +302,50 @@ class ModelCooldowns:
     def __init__(self) -> None:
         self.items: dict[str, int] = {}
         self.lock = threading.RLock()
+        self.loaded = False
 
     @staticmethod
     def key(uin: str, model: str) -> str:
         return f"{uin}|{model}"
 
+    def _load(self) -> None:
+        """从 ratelimit.json 恢复模型级冷却，与 POOL._scan() 的账号级恢复对称。
+
+        不加载的后果：进程重启后 items 为空，第一次 mark() 就把整个 models 段
+        覆盖成一条，其它账号的模型级冷却被静默丢弃（面板随之显示成正常）。
+        已在内存里的值优先，避免旧文件回滚新写入。
+        """
+        with self.lock:
+            if self.loaded:
+                return
+            self.loaded = True
+            try:
+                rd = json.loads(RL_FILE.read_text(encoding="utf-8-sig"))
+            except (OSError, ValueError):
+                return
+            now = now_ms()
+            for k, v in (rd.get("models") or {}).items():
+                until = v.get("until") if isinstance(v, dict) else v
+                if isinstance(until, (int, float)) and until > now:
+                    self.items[k] = max(self.items.get(k, 0), int(until))
+
     def mark(self, uin: str, model: str, until_ms: int) -> None:
+        self._load()
         with self.lock:
             k = self.key(uin, model)
             self.items[k] = max(until_ms, self.items.get(k, 0))
             self.write()
 
     def clear(self, uin: str, model: str) -> None:
+        self._load()
         with self.lock:
             if self.items.pop(self.key(uin, model), None) is not None:
                 self.write()
 
     def limited(self, uin: str, model: str) -> int:
-        return self.items.get(self.key(uin, model), 0) if now_ms() < self.items.get(self.key(uin, model), 0) else 0
+        self._load()
+        until = self.items.get(self.key(uin, model), 0)
+        return until if now_ms() < until else 0
 
     def write(self) -> None:
         try:
@@ -911,10 +948,10 @@ def chat_sync(model: str, payload: dict[str, Any],
     OpenAI 的 message 结构（工具调用、usage 一并保留）。
     """
     cfg = _load_cfg()
-    cred = POOL.pick(preferred, session_key(payload))
+    real = resolve_model(model, cfg)
+    cred = POOL.pick(preferred, session_key(payload), model=real)
     if not cred:
         return {"error": {"message": "本机没有可用的 WorkBuddy 账号", "type": "overloaded_error"}}
-    real = resolve_model(model, cfg)
     req: dict[str, Any] = {
         "model": real,
         "system": "",
@@ -952,10 +989,11 @@ def chat_sync(model: str, payload: dict[str, Any],
             status, res = forward_chat(cfg, cred, POOL.token_for(cred), body)
     if status != 200:
         if status == 429:
+            # 上游 429 是「账号×模型」级：只封这个账号的当前模型，
+            # 不能写账号级冷却，否则该账号其它模型（如 deepseek）也被一起停用。
             reset = parse_rate_limit_reset(res if isinstance(res, str) else "")
             MODEL_COOLDOWNS.mark(cred.uin or cred.uid, real,
                                  reset[0] if reset else now_ms() + int(cfg.get("rateLimitCooldownMs") or 60000))
-            POOL.mark_limited(cred.uid, reset[0] if reset else None)
         _log(f"← {real} account={POOL.label(cred)} 失败 HTTP {status}")
         return {"error": {"message": safe_error(res),
                           "type": "upstream_error", "status": status}}
@@ -1026,7 +1064,9 @@ def handle_messages(req: dict[str, Any], preferred: str | None = None
     wants_stream = req.get("stream") is True
     meta: dict[str, Any] = {}
 
-    cred = POOL.pick(preferred, session_key(req))
+    # 先用首个候选模型避让模型级冷却：首次选号也可能猜中正在限流的账号。
+    cred = POOL.pick(preferred, session_key(req),
+                     model=model_candidates(requested, cfg)[0])
     if not cred:
         return 503, {"type": "error", "error": {"type": "overloaded_error", "message": "本机没有可用的 WorkBuddy 账号"}}, False, meta
     route = "pin" if preferred else ("sticky" if cfg.get("stickyRouting") else "rotate")
@@ -1084,7 +1124,7 @@ def handle_messages(req: dict[str, Any], preferred: str | None = None
                 tried_auth = {cred.uid}
                 cur = cred
                 while len(tried_auth) < max(len(POOL.credentials), 1):
-                    nxt = POOL.pick(None, session_key(req))
+                    nxt = POOL.pick(None, session_key(req), model=model)
                     if not nxt or nxt.uid in tried_auth:
                         # 候选都试过或被冷却：退化为按 cursor 顺序找一个没试过的
                         nxt = None
@@ -1120,15 +1160,22 @@ def handle_messages(req: dict[str, Any], preferred: str | None = None
         if cfg.get("retryOnRateLimit") and status == 429 and not preferred:
             tried = {cred.uid}
             cur = cred
-            while status == 429 and len(tried) < max(len(POOL.credentials), 1):
+            # 换上来的账号也可能是登录态失效：只按 429 循环会立刻退出，
+            # 把 401 当成最终错误返回（后续健康账号没被试过）。
+            while status in (429, 401) and len(tried) < max(len(POOL.credentials), 1):
+                # 429 只记模型级（账号级会把该账号其它模型一起停掉）；
+                # 401 才是账号级失效，由下面的分支记账号级冷却。
                 reset = parse_rate_limit_reset(last_message)
-                if reset:
-                    POOL.mark_limited(cur.uid, reset[0])
-                else:
-                    POOL.mark_limited(cur.uid, ms=int(cfg.get("rateLimitCooldownMs") or 60000))
-                MODEL_COOLDOWNS.mark(cur.uin or cur.uid, model,
-                                     reset[0] if reset else now_ms() + int(cfg.get("rateLimitCooldownMs") or 60000))
-                nxt = POOL.pick(None, session_key(req))
+                if status == 429:
+                    MODEL_COOLDOWNS.mark(cur.uin or cur.uid, model,
+                                         reset[0] if reset else now_ms() + int(cfg.get("rateLimitCooldownMs") or 60000))
+                # 传 model 让 pick 同时避开该模型的冷却；POOL.pick 仍是 fail-open，
+                # 全部候选都被挡时会硬返回一个账号，所以还要排除已经试过的。
+                nxt = POOL.pick(None, session_key(req), model=model)
+                if nxt and nxt.uid in tried:
+                    nxt = None
+                if nxt is None:
+                    nxt = next((c for c in POOL.credentials if c.uid not in tried), None)
                 if not nxt or nxt.uid in tried:
                     break
                 _log(f"   {POOL.label(cur)} 限流(429)，换 {POOL.label(nxt)} 重试")
@@ -1145,6 +1192,9 @@ def handle_messages(req: dict[str, Any], preferred: str | None = None
                         status, res = forward_chat(cfg, cur, POOL.token_for(cur), body)
                         last_status = status
                         last_message = res if isinstance(res, str) else ""
+                    if status == 401:
+                        # 失效账号要打账号级冷却，否则下一轮 pick 还会选中它
+                        POOL.mark_limited(cur.uid, ms=int(cfg.get("authFailureCooldownMs") or 300_000))
                 if status == 200:
                     MODEL_COOLDOWNS.clear(cur.uin or cur.uid, model)
                     meta.update(used_model=model, started=attempt_start, account=POOL.label(cur))
@@ -1152,6 +1202,9 @@ def handle_messages(req: dict[str, Any], preferred: str | None = None
             if status == 429:
                 return 429, {"type": "error", "error": {"type": "rate_limit_error",
                             "message": "所有账号都在限流中，等一会儿再试"}}, False, meta
+            if status == 401:
+                return 401, {"type": "error", "error": {"type": "authentication_error",
+                            "message": "所有账号登录态均已失效且刷新失败，请在 WorkBuddy 桌面端重新登录"}}, False, meta
 
         if not cfg.get("modelFallback") or status not in FALLBACK_STATUSES:
             _log(f"   {model} 失败 HTTP {status}，放弃")
@@ -1169,6 +1222,9 @@ def _serve_success(upstream: Any, model: str, req: dict[str, Any], wants_stream:
     input_est = estimate_tokens(req.get("messages")) + estimate_tokens(req.get("system")) + estimate_tokens(req.get("tools"))
     translator = AnthropicTranslator(model, input_est)
     usage: dict[str, Any] = {}
+    # 流式响应在 handle_messages 返回后才被消费，此时调用方已记过路由日志，
+    # usage 必然为空。把可变字典放进 meta，调用方在流结束后读它就能拿到真实用量。
+    meta["usage"] = usage
 
     def events() -> Any:
         """产出 (event, data) 元组，供流式序列化与非流式聚合共用。"""

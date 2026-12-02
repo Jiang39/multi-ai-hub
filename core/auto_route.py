@@ -176,10 +176,13 @@ def route_log(*, endpoint: str, session_hash: str, platform: str, model: str,
         rec["error_type"] = error_type[:60]
     if usage:
         # 只保留数值型 token/credit，供按平台成本统计聚合。
-        for src, dst in (("prompt_tokens", "in"), ("completion_tokens", "out"),
+        # 适配器与 WorkBuddy 原生层的 usage 键名不同（prompt_tokens/completion_tokens
+        # 与 prompt/completion），两种都要认，否则 WB 的 in/out 恒为空。
+        for src, dst in (("prompt_tokens", "in"), ("prompt", "in"),
+                         ("completion_tokens", "out"), ("completion", "out"),
                          ("credit", "credit")):
             v = usage.get(src)
-            if isinstance(v, (int, float)):
+            if isinstance(v, (int, float)) and dst not in rec:
                 rec[dst] = v
     try:
         LOG_FILE.parent.mkdir(parents=True, exist_ok=True)

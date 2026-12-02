@@ -27,7 +27,7 @@ class ToolFormatTests(unittest.TestCase):
         self.assertEqual(json.loads(params), TOOLS[0]["function"]["parameters"])
 
     def test_other_platforms_keep_object(self) -> None:
-        for platform in ("loomy", "xiaohuanxiong", "qoder-intl", "qwenwork", ""):
+        for platform in ("xiaohuanxiong", "qwenwork", ""):
             body: dict = {}
             attach_tools(body, {"tools": TOOLS}, platform)
             self.assertIsInstance(body["tools"][0]["function"]["parameters"], dict, platform)

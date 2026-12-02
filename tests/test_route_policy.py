@@ -17,7 +17,7 @@ class StickyRouterTests(unittest.TestCase):
 
     def test_different_sessions_spread(self) -> None:
         routes = (("workbuddy", "m"), ("traework", "m"), ("qwenwork", "m"),
-                  ("loomy", "m"), ("qoder-intl", "m"), ("xiaohuanxiong", "m"))
+                  ("xiaohuanxiong", "m"))
         r = get_sticky_router(routes)
         logged = {p for p, _ in routes}
         picks = {r.pick(f"session-{i}", logged)[0] for i in range(60)}

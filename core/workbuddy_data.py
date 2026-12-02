@@ -587,6 +587,18 @@ def model_usage() -> dict:
         except Exception:
             pass
 
+    # 账号级冷却同样会让该账号在这个模型上不可用：401 失效是账号级的，
+    # 429 也可能只写了 accounts 段（chat_sync 与换号循环各有一条写路径）。
+    # 面板若只读 models 段，这些账号会被错误显示成「正常」，与网关实际不符。
+    # write() 用 uin 作键，uin 冲突时改用 uid，所以两种键都要能查到。
+    acct_cooldown: dict[str, dict] = {}
+    for k, v in live.items():
+        if not isinstance(v, dict):
+            continue
+        acct_cooldown[str(k)] = v
+        if v.get("uid"):
+            acct_cooldown.setdefault(str(v["uid"]), v)
+
     now_ts = _dt.now().timestamp()
     model_status = []
     for model in watching:
@@ -595,18 +607,29 @@ def model_usage() -> dict:
         for acct in sorted(accounts):
             key = f"{acct}|{model}"
             lv = live_models.get(key)
-            until = int(lv.get("until") or 0) if lv else 0
+            mod_until = int(lv.get("until") or 0) if lv else 0
+            av = acct_cooldown.get(acct) or {}
+            acct_until = int(av.get("until") or 0)
+            # 两个维度都在冷却时取更晚的那个，并用它对应的展示时间
+            active = []
+            if mod_until / 1000 > now_ts:
+                active.append(("model", mod_until, str(lv.get("local") or "")))
+            if acct_until / 1000 > now_ts:
+                active.append(("account", acct_until, str(av.get("local") or "")))
             label = uin_names.get(acct, "")
-            if until / 1000 > now_ts:
+            if active:
+                reason, _until, local = max(active, key=lambda x: x[1])
                 # ratelimit.json 的 local 字段已是 UTC+8 展示串，直接用，避免二次 +8h
                 cells.append({
                     "account": acct,
                     "name": label,
                     "state": "limited",
-                    "recovery": str(lv.get("local") or "") if lv else "",
+                    "recovery": local,
+                    "reason": reason,
                 })
             else:
-                cells.append({"account": acct, "name": label, "state": "ok", "recovery": ""})
+                cells.append({"account": acct, "name": label, "state": "ok",
+                              "recovery": "", "reason": ""})
         limited = [c["account"] for c in cells if c["state"] == "limited"]
         overall = "limited" if limited else ("warn" if fs["rate429"] else "ok")
         model_status.append({
