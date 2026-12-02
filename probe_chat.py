@@ -5,7 +5,6 @@
 返回文本/错误码，不打印令牌。这是「目录可见」之外的「实际可用」验证。
 
 用法：
-    python probe_chat.py loomy        # 只测 Loomy
     python probe_chat.py xhx          # 只测小浣熊
     python probe_chat.py all          # 测所有已实现的平台
 """
@@ -61,30 +60,6 @@ def outcome(status: int, data: Any) -> str:
     return f"HTTP {status}"
 
 
-def test_loomy() -> None:
-    """Loomy：标准 OpenAI /v1/chat/completions，模型 id 直接用。"""
-    sess = pm.loomy_session()
-    token, trace = sess["token"], uuid.uuid4().hex
-    headers = {
-        "Accept": "application/json",
-        "Authorization": f"Bearer {token}",
-        "token": token,
-        "traceparent": f"00-{trace}-{trace[:16]}-01",
-        "loomy-version": "0.9.38",
-        "X-Loomy-Request-Purpose": "chat.message",
-    }
-    models = ["DeepSeek-V4.1-Flash", "deepseek-v4-flash-1017", "GLM-5.3-Flash"]
-    print("=== Loomy ===")
-    for m in models:
-        try:
-            st, data = post_json("https://loomyad.xunfei.cn/api/v1/chat/completions", headers,
-                                 {"model": m, "messages": [{"role": "user", "content": PROMPT}],
-                                  "max_tokens": 1, "stream": False})
-            print(f"  {m:28s} {outcome(st, data)}")
-        except Exception as e:
-            print(f"  {m:28s} 异常：{e}")
-
-
 def test_xhx() -> None:
     """小浣熊：标准 OpenAI /chat/completions，模型名带 sn- 前缀。"""
     sess = pm.xhx_session()
@@ -116,26 +91,14 @@ def main() -> int:
             s.reconfigure(encoding="utf-8", errors="replace")
         except Exception:
             pass
-    which = sys.argv[1] if len(sys.argv) > 1 else "loomy"
+    which = sys.argv[1] if len(sys.argv) > 1 else "xhx"
     print(f"最小聊天实测（max_tokens=1，微量消耗）  "
           f"{datetime.now(timezone(timedelta(hours=8))).strftime('%Y-%m-%d %H:%M:%S')}\n")
-    if which in ("all", "loomy"):
-        try:
-            test_loomy()
-        except Exception as e:
-            print(f"Loomy 失败：{e}")
-        print()
     if which in ("all", "xhx"):
         try:
             test_xhx()
         except Exception as e:
             print(f"小浣熊失败：{e}")
-        print()
-    if which in ("all", "qoder"):
-        try:
-            test_qoder()
-        except Exception as e:
-            print(f"Qoder 失败：{e}")
         print()
     if which in ("all", "qwenwork"):
         try:
@@ -153,24 +116,10 @@ def main() -> int:
 
 
 
-# ---------------------------------------------------------------- Qoder / QwenWork（COSY 签名 + 完整 body）
+# ---------------------------------------------------------------- QwenWork（COSY 签名 + 完整 body）
 import base64 as _b64
 import hashlib as _hashlib
 import time as _time
-
-_STD = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
-_CUSTOM = "_doRTgHZBKcGVjlvpC,@aFSx#DPuNJme&i*MzLOEn)sUrthbf%Y^w.(kIQyXqWA!"
-_TABLE = {ord(s): ord(d) for s, d in zip(_STD, _CUSTOM)}
-_TABLE[ord("=")] = ord("$")
-
-
-def _encode_qoder(body: bytes) -> bytes:
-    t = _b64.b64encode(body)
-    n = len(t)
-    third = n // 3
-    ordered = t[n - third:] + t[third:n - third] + t[:third]
-    return bytes(_TABLE.get(x, x) for x in ordered)
-
 
 def _sse_outcome(status: int, raw: str) -> str:
     if status >= 400:
@@ -220,44 +169,6 @@ def _post_raw(url: str, headers: dict[str, str], data: bytes) -> tuple[int, str]
         return e.code, e.read().decode("utf-8", "replace")
     except Exception as e:
         return 0, str(e)[:200]
-
-
-def _qoder_body(key: str) -> dict[str, Any]:
-    rid = uuid.uuid4().hex
-    return {
-        "request_id": rid, "request_set_id": rid, "chat_record_id": rid,
-        "session_id": rid, "stream": True, "chat_task": "FREE_INPUT",
-        "is_reply": True, "is_retry": False, "source": 1, "version": "3",
-        "session_type": "qodercli", "agent_id": "agent_common", "task_id": "common",
-        "system": "", "messages": [{"role": "user", "content": PROMPT}], "tools": [],
-        "parameters": {"max_tokens": 1},
-        "chat_context": {"text": PROMPT, "features": [], "chatPrompt": "",
-                         "extra": {"context": [], "modelConfig": {"key": key, "is_reasoning": False},
-                                   "originalContent": PROMPT}},
-        "model_config": {"key": key, "source": "system", "format": "openai", "is_reasoning": False},
-        "business": {"product": "cli", "version": "1.0.0", "type": "agent", "stage": "start",
-                     "id": rid, "name": PROMPT[:30], "begin_at": int(_time.time() * 1000)},
-    }
-
-
-def test_qoder() -> None:
-    """Qoder 国际版：COSY 签名 + 自定义表编码 body，key 用 upstream key。"""
-    sess = pm.qoder_session()
-    url = "https://api3.qoder.sh/algo/api/v2/service/pro/sse/agent_chat_generation?FetchKeys=llm_model_result&AgentId=agent_common&Encode=1"
-    models = [("DeepSeek-Flash", "dfmodel"), ("GLM-5.3", "gmodel"),
-              ("Kimi-K3.1-Pro", "kmodel_latest")]
-    print("=== Qoder 国际版 ===")
-    for name, key in models:
-        try:
-            body = _qoder_body(key)
-            raw = json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-            encoded = _encode_qoder(raw)
-            headers = pm._cosy_auth(sess, url, encoded.decode("ascii"))
-            headers["Accept"] = "text/event-stream"
-            st, text = _post_raw(url, headers, encoded)
-            print(f"  {name:20s} {_sse_outcome(st, text)}")
-        except Exception as e:
-            print(f"  {name:20s} 异常：{str(e)[:160]}")
 
 
 def _qwen_body(key: str) -> dict[str, Any]:

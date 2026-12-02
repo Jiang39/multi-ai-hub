@@ -1,6 +1,6 @@
 """平台适配器接口。
 
-每个平台（qoder-intl / qwenwork / loomy / xiaohuanxiong）实现这五个方法。
+每个平台（qwenwork / xiaohuanxiong / traework / workbuddy）实现这五个方法。
 未接协议的适配器继承 StubAdapter 即可：框架能发现、能显示、能跳过，
 但不会伪造签到成功或额度数字。
 
@@ -107,10 +107,10 @@ class StubAdapter(PlatformAdapter):
 
 def load_registry() -> dict[str, PlatformAdapter]:
     """加载所有适配器实例。导入失败不拖垮整个框架。"""
-    from adapters import loomy, qoder_intl, qwenwork, traework, workbuddy, xiaohuanxiong
+    from adapters import qwenwork, traework, workbuddy, xiaohuanxiong
 
     registry: dict[str, PlatformAdapter] = {}
-    for module in (qoder_intl, qwenwork, loomy, xiaohuanxiong, traework, workbuddy):
+    for module in (qwenwork, xiaohuanxiong, traework, workbuddy):
         for attr in dir(module):
             cls = getattr(module, attr)
             if isinstance(cls, type) and issubclass(cls, PlatformAdapter) and cls is not PlatformAdapter:
@@ -122,12 +122,30 @@ def load_registry() -> dict[str, PlatformAdapter]:
     return registry
 
 
-def write_json(path: Path, data: Any) -> None:
-    """原子写：临时名含 pid+uuid，避免面板/网关/CLI 并发写相互踩踏。"""
+def write_json(path: Path, data: Any, *, backup: bool = False) -> None:
+    """原子写：临时名含 pid+uuid，避免面板/网关/CLI 并发写相互踩踏。
+
+    backup=True 时在替换前把旧文件复制为 .bak，启动时可恢复损坏的主文件。
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f"{path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
     try:
         tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        if backup and path.exists():
+            # 先把旧主文件复制到 .bak（自身也走原子替换），全程主文件始终存在，
+            # 避免 rename 与 replace 之间读侧拿到“文件不存在”的空默认值。
+            bak = path.with_suffix(path.suffix + ".bak")
+            bak_tmp = bak.with_name(f"{bak.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
+            try:
+                bak_tmp.write_text(path.read_text(encoding="utf-8"), encoding="utf-8")
+                bak_tmp.replace(bak)
+            except OSError:
+                pass
+            finally:
+                try:
+                    bak_tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
         tmp.replace(path)
     finally:
         try:
@@ -142,4 +160,12 @@ def read_json(path: Path, default: Any) -> Any:
     try:
         return json.loads(path.read_text(encoding="utf-8-sig"))
     except (OSError, ValueError):
-        return default
+        pass
+    # 主文件损坏：尝试从 .bak 恢复（write_json backup=True 写入）
+    bak = path.with_suffix(path.suffix + ".bak")
+    try:
+        if bak.exists():
+            return json.loads(bak.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        pass
+    return default

@@ -4,13 +4,13 @@
 
 ## 功能
 
-- **6 个平台统一接入**：WorkBuddy、Qoder 国际版、QwenWork、Loomy、小浣熊、TraeWork CN
+- **4 个平台统一接入**：WorkBuddy、QwenWork、小浣熊、TraeWork CN
 - **统一面板**（默认 `127.0.0.1:8798`）：每账号额度卡、近 7/30 天用量、账号×模型限流矩阵、服务端备注名
 - **统一网关**（默认 `127.0.0.1:8899`）：
   - Anthropic `/v1/messages`（原生协议，含流式、工具调用）
   - OpenAI `/v1/chat/completions`
   - `平台/模型` 前缀路由到指定平台；无前缀按能力分级 + 会话 sticky 自动路由（工具请求只在支持工具的平台池里选）
-  - 自动路由按请求特征分流：工具/工具历史/图片 → 工具能力池；纯文本 → 已验证可用的平台池（默认不含 Loomy）；失败/排队自动迁移并记住新渠道
+  - 自动路由按请求特征分流：工具/工具历史/图片 → 工具能力池；纯文本 → 已验证可用的平台池；失败/排队自动迁移并记住新渠道
 - **账号池治理**：sticky 哈希选号、账号级 + 模型级双层冷却、429 自动换号、连续失败临时停用、prompt 缓存命中统计
 - **网关日志按大小轮转 + 定时清理**（5MB / 3 份 / 14 天）
 
@@ -70,7 +70,7 @@ http://127.0.0.1:8899
 
 - **统一模型名（推荐）**：`deepseek-v4.1-flash`、`glm-5.3`、`kimi-k3.1-pro`。
   `/v1/models` 只列这三种，客户端**只显示模型、不显示平台**，后台自动选平台：
-  默认 WorkBuddy 优先，限流/失败时依次切 Trae、小浣熊、QwenWork、Loomy、Qoder。
+  默认 WorkBuddy 优先，限流/失败时依次切 Trae、小浣熊、QwenWork。
   旧 Claude 假名 `claude-sonnet-1`/`claude-haiku-2`（DS）、`claude-fable-1`（GLM）、
   `claude-mythos-1`（Kimi）也会自动归一到统一模型名，无需改客户端配置。
 - **平台前缀（可选硬绑）**：`xiaohuanxiong/sn-glm-5-3` —— 只走指定平台的指定模型。
@@ -82,11 +82,9 @@ http://127.0.0.1:8899
 
 | 平台 | DeepSeek | GLM | Kimi |
 |---|---|---|---|
-| Qoder 国际版 | ✓ | ✓ | ✓ |
 | QwenWork | ✓ | ✓ | ✓ |
 | 小浣熊 | ✓ | ✓ | ✓ |
 | TraeWork CN | ✓ | ✓ | K3（3.1 Pro 套餐受限）|
-| Loomy | ✓ | ✓ | —（该客户端无 Kimi）|
 
 具体上游内部 key 与签名实现见 `core/protocols.py` 的 `VERIFIED_MODELS`。客户端版本漂移可能导致协议失效，升级后请先跑 `probe_chat.py` 复测。
 
@@ -135,7 +133,7 @@ python hub.py status --service   # 显示面板/网关是否存活、PID、HTTP 
 ```
 
 `status --service` 末尾会并列显示各平台【协议适配版本 vs 本机实测版本】。版本从本机客户端
-安装目录只读探测（Qoder/Trae/Loomy 可识别，其余显示"未知"）；如需覆盖可在
+安装目录只读探测（Trae 可识别，其余显示"未知"）；如需覆盖可在
 `config/versions.json`（从 `config/versions.example.json` 复制）里配置 `_install_dirs`。
 注意：**版本漂移不等于协议失效**——声明性版本头服务端通常宽容，真正判据是 probe。
 
@@ -143,7 +141,7 @@ python hub.py status --service   # 显示面板/网关是否存活、PID、HTTP 
 
 ```bash
 python hub.py probe           # 探测所有已登录平台
-python hub.py probe --platform loomy
+python hub.py probe --platform traework
 ```
 
 失败时退出码为 1，可用于计划任务告警（安装脚本已含每周一次的 `MultiHubProbe` 任务模板）。
@@ -161,9 +159,9 @@ python hub.py probe --platform loomy
 - 会话键优先级：`x-hub-session` 头 > `metadata.conversation_id` > 第一条用户消息 anchor；无稳定 ID 时另有最近 16 条前缀 HMAC 作为亲和候选键，跨轮稳定且话题突变可区分。
 - 会话 sticky 持久化到 `data/sticky.json`，网关重启后保留；大图片（>2MB base64）请求失败不迁移，避免重复传输。
 - 能力池可配置：`config/auto-route.json` 的 `toolCapable` / `plainCapable` 可覆盖默认平台池（见 `config/auto-route.example.json`）。
-- 默认纯文本池：WorkBuddy / 小浣熊 / Trae / QwenWork / Qoder（Loomy 实测超时/空内容，默认不在池；显式 `loomy/模型` 仍可用）。
+- 默认纯文本池：WorkBuddy / 小浣熊 / Trae / QwenWork。
 - 某渠道对特定模型偶发空内容/限流/5xx 时，同一次请求内自动迁移到下一渠道；迁移原因记为 `fallback`，可在面板"路由观测"查看。
-- 并发治理：每账号并发 1 + 400ms 最小间隔；Qoder 排队按 `retryAfterSeconds` 有界等待后重试，超时迁移。
+- 并发治理：每账号并发 1 + 400ms 最小间隔；排队信号按 `retryAfterSeconds` 有界等待后重试，超时迁移。
 - 真流式（实验）：`config/auto-route.json` 设 `"streamMode": "native"` 后，小浣熊 / Trae 纯文本请求启用逐 token SSE；默认关闭，走已验证的聚合包装路径。
 - 路由日志：`data/route-log.jsonl`（5MB 轮转，保留 3 份），每条只记录时间、端点、会话哈希前缀、平台、模型、原因、结果、错误类型与 token 用量，不记录 prompt 或凭据；面板支持今日/7天/30天用量窗口。
 - 面板"并发状态"显示非 WorkBuddy 渠道的 `in_flight / waiting / parallel_limit`（WorkBuddy 走原生路径不经过 RateGate）。
@@ -171,10 +169,13 @@ python hub.py probe --platform loomy
 ## 已知限制
 
 - 非 WorkBuddy 平台默认以**非流式聚合**包装成 SSE；实验开关 `streamMode: "native"` 可对小浣熊 / Trae 纯文本启用逐 token SSE，其它平台仍为聚合。
-- COSY 系平台（Qoder / QwenWork）是否接受 OpenAI tools 字段未逐一实测；小浣熊 / Loomy 的工具调用已验证。
+- COSY 系平台（QwenWork）是否接受 OpenAI tools 字段未逐一实测；小浣熊的工具调用已验证。
 - 协议依赖具体客户端版本，客户端升级后可能需要更新 `protocols.py` 中的版本头与签名参数。
 - 签到由 `hub.py checkin` 与计划任务调度，WorkBuddy 另有独立签到脚本；两者都幂等。
 - 网关重启后账号池选号游标（`POOL.cursor`）与内存中的 token 刷新缓存会重置；冷却状态已落盘不受影响。
+- WorkBuddy 登录态失效（401 且刷新失败）时，该账号冷却 `authFailureCooldownMs`（默认 300000ms，5 分钟，
+  配置项在 `config/workbuddy-gateway.json`），期间自动改用其它可用账号；冷却同样写入 `runtime/ratelimit.json`，
+  网关重启后仍生效。若全部账号均失效且刷新失败，返回认证错误并提示重新登录。
 - **解密依赖**：新版 WorkBuddy 的 `$wbEncrypted` 凭据借客户端自带 runtime（node 子进程）解密，
   因此需要本机安装 WorkBuddy 桌面端且 runtime 路径可发现；客户端升级加密方案后需同步更新解密逻辑。
   解密失败时该账号会被跳过，`status` 会反映账号数减少。

@@ -177,6 +177,22 @@ class AccountPool:
             if old.get(uid) and old[uid] != cred.access_token:
                 self.refreshed.pop(uid, None)
         self.credentials = list(by_uid.values())
+        # 从 ratelimit.json 恢复账号级冷却（含 401 失效标记），避免重启后重复命中失效账号。
+        # write() 以 uin 作为 accounts 的 key，这里映射回 pick() 使用的 uid。
+        uin_to_uid = {c.uin: c.uid for c in by_uid.values() if c.uin}
+        try:
+            rl = json.loads(RL_FILE.read_text(encoding="utf-8-sig"))
+            for u, v in (rl.get("accounts") or {}).items():
+                until = v.get("until") if isinstance(v, dict) else v
+                if isinstance(until, (int, float)) and until > now_ms():
+                    # 新格式项里带 uid，直接用它；旧格式（无 uid）仍按 uin→uid 映射。
+                    if isinstance(v, dict) and v.get("uid"):
+                        key = str(v["uid"])
+                    else:
+                        key = uin_to_uid.get(str(u), str(u))
+                    self.cooldowns[key] = max(self.cooldowns.get(key, 0), int(until))
+        except (OSError, ValueError):
+            pass
         self.scanned_at = now_ms()
 
     @staticmethod
@@ -197,6 +213,8 @@ class AccountPool:
         until = min(max(until_ms if until_ms is not None else now_ms() + max(1000, ms), now_ms() + 1000), cap)
         with self.lock:
             self.cooldowns[uid] = max(until, self.cooldowns.get(uid, 0))
+        # 落盘：网关重启后仍能避开失效账号（否则 sticky 又会选中它导致 401）。
+        MODEL_COOLDOWNS.write()
 
     def token_for(self, c: Credential) -> str:
         return self.refreshed.get(c.uid, c.access_token)
@@ -300,10 +318,16 @@ class ModelCooldowns:
                 cred_by_uid = {c.uid: c for c in POOL.credentials}
                 cooldowns = dict(POOL.cooldowns)
             accounts = {}
+            used_keys: set[str] = set()
             for uid, until in cooldowns.items():
                 c = cred_by_uid.get(uid)
                 key = (c.uin or c.uid) if c else uid
-                accounts[key] = {"until": until, "local": _local(until)}
+                # 多个账号共用 uin 时后续账号改以 uid 为 key，避免互相覆盖；
+                # uid 显式记在项里，恢复时优先使用。
+                if key in used_keys:
+                    key = uid
+                used_keys.add(key)
+                accounts[key] = {"until": until, "local": _local(until), "uid": uid}
             with self.lock:
                 models = {k: {"until": u, "local": _local(u)}
                           for k, u in self.items.items() if u > now_ms()}
@@ -1053,8 +1077,45 @@ def handle_messages(req: dict[str, Any], preferred: str | None = None
                 return _serve_success(res, model, req, wants_stream, meta)
 
         if token_expired and status == 401:
-            return 401, {"type": "error", "error": {"type": "authentication_error",
-                        "message": "账号登录态已失效且刷新失败，请在 WorkBuddy 桌面端重新登录"}}, False, meta
+            # 登录态失效且刷新失败：标记该账号冷却，改用其它账号重试，避免 sticky
+            # 路由反复选中同一个失效账号导致一直报错。
+            POOL.mark_limited(cred.uid, ms=int(cfg.get("authFailureCooldownMs") or 300_000))
+            if not preferred:
+                tried_auth = {cred.uid}
+                cur = cred
+                while len(tried_auth) < max(len(POOL.credentials), 1):
+                    nxt = POOL.pick(None, session_key(req))
+                    if not nxt or nxt.uid in tried_auth:
+                        # 候选都试过或被冷却：退化为按 cursor 顺序找一个没试过的
+                        nxt = None
+                        for cand in POOL.credentials:
+                            if cand.uid not in tried_auth:
+                                nxt = cand
+                                break
+                    if not nxt or nxt.uid in tried_auth:
+                        break
+                    _log(f"   {POOL.label(cur)} 登录态失效(401)，换 {POOL.label(nxt)} 重试")
+                    cur = nxt
+                    tried_auth.add(nxt.uid)
+                    attempt_start = now_ms()
+                    status, res = forward_chat(cfg, cur, POOL.token_for(cur), body)
+                    last_status, last_message = status, res if isinstance(res, str) else ""
+                    if status == 401:
+                        refreshed = POOL.refresh(cur)
+                        if refreshed:
+                            cur = refreshed
+                            status, res = forward_chat(cfg, cur, POOL.token_for(cur), body)
+                            last_status, last_message = status, res if isinstance(res, str) else ""
+                    if status == 200:
+                        cred = cur  # 后续模型候选也用已验证可用的账号
+                        MODEL_COOLDOWNS.clear(cur.uin or cur.uid, model)
+                        meta.update(used_model=model, started=attempt_start, account=POOL.label(cur))
+                        return _serve_success(res, model, req, wants_stream, meta)
+                    if status == 401:
+                        POOL.mark_limited(cur.uid, ms=int(cfg.get("authFailureCooldownMs") or 300_000))
+            if status == 401:
+                return 401, {"type": "error", "error": {"type": "authentication_error",
+                            "message": "所有账号登录态均已失效且刷新失败，请在 WorkBuddy 桌面端重新登录"}}, False, meta
 
         if cfg.get("retryOnRateLimit") and status == 429 and not preferred:
             tried = {cred.uid}

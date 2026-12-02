@@ -94,5 +94,6 @@
   "stripSystemOnReject": true,
   "stickyRouting": true,
   "retryOnRateLimit": true,
-  "rateLimitCooldownMs": 60000
+  "rateLimitCooldownMs": 60000,
+  "authFailureCooldownMs": 300000
 }

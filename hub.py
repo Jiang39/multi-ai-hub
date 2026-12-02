@@ -67,22 +67,17 @@ ALIAS_ROUTES: dict[str, tuple[tuple[str, str], ...]] = {
         ("traework", "deepseek-v4.1-flash"),
         ("xiaohuanxiong", "sn-deepseek-v4-1-flash-1017"),
         ("qwenwork", "deepseek-flash"),
-        ("loomy", "DeepSeek-V4.1-Flash"),
-        ("qoder-intl", "DeepSeek-Flash"),
     ),
     "glm-5.3": (
         ("workbuddy", "glm-5.3-flash"),
         ("traework", "glm-5.3"),
         ("xiaohuanxiong", "sn-glm-5-3"),
         ("qwenwork", "glm-5.3"),
-        ("loomy", "GLM-5.3-Flash"),
-        ("qoder-intl", "GLM-5.3"),
     ),
     "kimi-k3.1-pro": (
         ("workbuddy", "kimi-k3-1"),
         ("xiaohuanxiong", "sn-kimi-k3-1-pro"),
         ("qwenwork", "kimi-k3.1-pro"),
-        ("qoder-intl", "Kimi-K3.1-Pro"),
         ("traework", "kimi-k3"),
     ),
     # 免费档只在 WorkBuddy 有真实服务；自动路由表为空时回退到 WorkBuddy。
@@ -120,15 +115,9 @@ ANTHROPIC_PATHS = ("/v1/messages", "/v1/messages/count_tokens")
 
 
 def native_stream_enabled() -> bool:
-    """真流式开关：config/auto-route.json 的 streamMode == "native"（默认关闭，聚合回退）。"""
-    try:
-        cfg = ROOT / "config" / "auto-route.json"
-        if cfg.exists():
-            d = json.loads(cfg.read_text(encoding="utf-8-sig"))
-            return isinstance(d, dict) and str(d.get("streamMode") or "").lower() == "native"
-    except (OSError, ValueError):
-        pass
-    return False
+    """真流式开关：和热加载共用同一份 RouteConfig 快照，避免双读源不一致。"""
+    from core.auto_route import current_config
+    return current_config().stream_mode.lower() == "native"
 
 
 def anthropic_message_to_sse(message: dict[str, Any]) -> list[str]:
@@ -159,6 +148,8 @@ def anthropic_message_to_sse(message: dict[str, Any]) -> list[str]:
         cb = dict(block)
         if btype == "text":
             cb["text"] = ""
+        elif btype == "thinking":
+            cb["thinking"] = ""
         elif btype == "tool_use":
             cb["input"] = {}
         events.append(("content_block_start", {"type": "content_block_start",
@@ -166,6 +157,10 @@ def anthropic_message_to_sse(message: dict[str, Any]) -> list[str]:
         if btype == "text" and block.get("text"):
             events.append(("content_block_delta", {"type": "content_block_delta", "index": i,
                                                    "delta": {"type": "text_delta", "text": block["text"]}}))
+        elif btype == "thinking" and block.get("thinking"):
+            events.append(("content_block_delta", {"type": "content_block_delta", "index": i,
+                                                   "delta": {"type": "thinking_delta",
+                                                             "thinking": block["thinking"]}}))
         elif btype == "tool_use" and block.get("input"):
             events.append(("content_block_delta", {"type": "content_block_delta", "index": i,
                                                    "delta": {"type": "input_json_delta",
@@ -261,6 +256,11 @@ def _openai_to_anthropic(result: dict[str, Any], model: str) -> dict[str, Any]:
     msg = (choices[0].get("message") or {}) if choices and isinstance(choices[0], dict) else {}
     content = msg.get("content") or ""
     blocks: list[dict[str, Any]] = []
+    reasoning = msg.get("reasoning_content")
+    if isinstance(reasoning, str) and reasoning:
+        # 推理内容单独成 thinking block，绝不混入 text（避免英文思考被当成回答）。
+        # 不伪造 signature：网关无法生成 Anthropic 签名，空签名会让严格客户端拒绝消息。
+        blocks.append({"type": "thinking", "thinking": reasoning})
     if content:
         blocks.append({"type": "text", "text": str(content)})
     for tc in msg.get("tool_calls") or []:
@@ -288,6 +288,16 @@ def _openai_to_anthropic(result: dict[str, Any], model: str) -> dict[str, Any]:
         "stop_sequence": None,
         "usage": usage_out,
     }
+
+
+def _has_answer_content(message: dict[str, Any]) -> bool:
+    """是否有可呈现的内容：正文、工具调用或推理思考块。
+
+    纯思考回复（reasoning-only）对思考模型是合法结果，客户端能显示 thinking block，
+    不应判为空内容而触发 fallback/400。
+    """
+    return any(isinstance(b, dict) and b.get("type") in ("text", "tool_use", "thinking")
+               for b in (message.get("content") or []))
 
 
 def _dispatch_platform_model(svc: HubService, model: str, req: dict[str, Any]) -> tuple[bool, dict[str, Any]]:
@@ -438,8 +448,13 @@ def cmd_probe(svc: HubService, platform: str | None = None) -> int:
 
 def cmd_sync(svc: HubService) -> None:
     """扫描并纳管所有平台账号：WorkBuddy 写网关池+bind 签到，其余平台报告当前账号。"""
-    from core.sync import sync_all
+    from core.sync import sync_all, sync_client_session
+    # 先做全平台纳管，再把客户端当前登录的新令牌同步到网关池+快照。
+    # 顺序很重要：sync_all 会用旧快照写池，若放在后面会覆盖刚同步的新令牌。
     report = sync_all(svc)
+    session = sync_client_session()
+    for item in session.get("synced", []):
+        print(f"  [会话同步] {item}")
     wb = report.get("workbuddy", {})
     print(f"WorkBuddy：发现 {wb.get('found', 0)} 个账号，网关池写入 {len(wb.get('pool_written', []))} 个")
     for item in wb.get("bind_added", []):
@@ -455,6 +470,21 @@ def cmd_sync(svc: HubService) -> None:
         print(f"  {platform:14s}: {', '.join(accts) if accts else '未登录'}")
 
 
+def cmd_session_sync() -> int:
+    """把客户端当前登录态的新令牌同步到网关池 + 签到快照。"""
+    from core.sync import sync_client_session
+    report = sync_client_session()
+    for item in report.get("synced", []):
+        print(f"  [已同步] {item}")
+    for item in report.get("skipped", []):
+        print(f"  [跳过] {item}")
+    for item in report.get("errors", []):
+        print(f"  [错误] {item}")
+    if not report.get("synced"):
+        print("  无变更")
+    return 1 if report.get("errors") else 0
+
+
 def cmd_checkin(svc: HubService, platform: str | None) -> None:
     results = svc.run_checkin(platform)
     if not results:
@@ -464,11 +494,82 @@ def cmd_checkin(svc: HubService, platform: str | None) -> None:
         print(f"[{r['status']:12s}] {r['platform']}/{r['label']} +{r['gained']:.2f} {r['message']}")
 
 
-def cmd_selftest(svc: HubService, offline: bool = False) -> int:
+def cmd_config_check() -> int:
+    """校验所有配置/状态文件的 JSON 结构与关键字段，明确指出错误。"""
+    errors: list[str] = []
+    required = [ROOT / "config" / "workbuddy-gateway.json"]
+    jsons = required + [ROOT / "config" / "auto-route.json",
+                        ROOT / "config" / "versions.json",
+                        ROOT / "data" / "aliases.json",
+                        ROOT / "data" / "limits.json"]
+    for p in jsons:
+        if not p.exists():
+            if p in required:
+                errors.append(f"{p.name}: 缺少必需配置（请从 *.example.json 复制并填写）")
+            continue
+        try:
+            json.loads(p.read_text(encoding="utf-8-sig"))
+        except ValueError as e:
+            errors.append(f"{p.name}: JSON 损坏 {e}")
+    # auto-route 平台名校验（直接从磁盘读，不依赖进程当前热加载状态）
+    known = {"workbuddy", "xiaohuanxiong", "traework", "qwenwork"}
+    ar_cfg = ROOT / "config" / "auto-route.json"
+    if ar_cfg.exists():
+        try:
+            cfg = json.loads(ar_cfg.read_text(encoding="utf-8-sig"))
+        except ValueError:
+            cfg = {}
+        if isinstance(cfg, dict):
+            for field in ("toolCapable", "plainCapable"):
+                caps = cfg.get(field)
+                if caps is not None and not isinstance(caps, list):
+                    errors.append(f"auto-route.json {field}: 必须是数组")
+                    continue
+                for x in caps or []:
+                    if str(x) not in known:
+                        errors.append(f"auto-route.json {field}: 未知平台 {x}")
+    # 必需配置关键字段校验（JSON 能解析但字段缺失时网关仍无法工作）
+    wb_cfg = ROOT / "config" / "workbuddy-gateway.json"
+    if wb_cfg.exists():
+        try:
+            wd = json.loads(wb_cfg.read_text(encoding="utf-8-sig"))
+        except ValueError:
+            wd = None
+        if isinstance(wd, dict):
+            models_cfg = wd.get("models")
+            mp = models_cfg.get("map") if isinstance(models_cfg, dict) else None
+            if not isinstance(mp, dict) or not mp:
+                errors.append("workbuddy-gateway.json models.map: 缺失或为空")
+            up = wd.get("upstream")
+            if not isinstance(up, dict) or not str(up.get("baseUrl") or "").strip():
+                errors.append("workbuddy-gateway.json upstream.baseUrl: 缺失或为空")
+            acct = wd.get("accounts")
+            if not isinstance(acct, dict) or not acct.get("dirs"):
+                errors.append("workbuddy-gateway.json accounts.dirs: 缺失或为空")
+    # 模型映射校验
+    for alias, routes in ALIAS_ROUTES.items():
+        if not routes:
+            errors.append(f"ALIAS_ROUTES[{alias}]: 空路由表")
+        for pid, mid in routes:
+            if not mid:
+                errors.append(f"ALIAS_ROUTES[{alias}]: {pid} 模型名为空")
+    if errors:
+        print("配置检查失败：")
+        for e in errors:
+            print(f"  - {e}")
+        return 1
+    print("配置检查通过：JSON 可解析，平台名/模型映射有效")
+    return 0
+
+
+def cmd_selftest(svc: HubService, offline: bool = False, as_json: bool = False) -> int:
     failures: list[str] = []
+    results: list[dict[str, Any]] = []
 
     def check(name: str, cond: bool, detail: str = "") -> None:
-        print(f"  [{'PASS' if cond else 'FAIL'}] {name}" + (f" — {detail}" if detail else ""))
+        if not as_json:
+            print(f"  [{'PASS' if cond else 'FAIL'}] {name}" + (f" — {detail}" if detail else ""))
+        results.append({"name": name, "ok": bool(cond), "detail": detail})
         if not cond:
             failures.append(name)
 
@@ -483,10 +584,9 @@ def cmd_selftest(svc: HubService, offline: bool = False) -> int:
         and any("glm" in m.lower() for m in p["declaredModels"])
         for p in status["platforms"]
     ))
-    # Kimi：Loomy 无 Kimi 是用户已确认接受的例外
-    check("除 Loomy 外均声明 kimi", all(
+    check("各家均声明 kimi", all(
         any("kimi" in m.lower() for m in p["declaredModels"])
-        for p in status["platforms"] if p["platform"] != "loomy"
+        for p in status["platforms"]
     ))
     limits = svc.refresh_limits()
     check("limits.json 可写入", LIMITS_FILE.exists() and isinstance(limits["limits"], list),
@@ -496,16 +596,21 @@ def cmd_selftest(svc: HubService, offline: bool = False) -> int:
           f"共 {len(accts)} 个：" + ", ".join(a.key for a in accts[:12]))
     # chat 冒烟：联网验证网关链路（会消耗极少额度）；--offline 可跳过。
     # 只对实际已登录的平台做冒烟，且必须拿到真实内容才算 PASS（避免 error 假阳性）。
+    skipped: list[str] = []
     if offline:
-        print("  [SKIP] 网关 chat 冒烟（--offline，不联网、不消耗额度）")
+        skipped.append("网关 chat 冒烟（--offline，不联网、不消耗额度）")
+        if not as_json:
+            print(f"  [SKIP] {skipped[-1]}")
     else:
         smoke_platform = None
-        for pid in ("workbuddy", "qoder-intl", "qwenwork", "xiaohuanxiong", "traework", "loomy"):
+        for pid in ("workbuddy", "qwenwork", "xiaohuanxiong", "traework"):
             if any(p["platform"] == pid and p["ok"] for p in status["platforms"]):
                 smoke_platform = pid
                 break
         if not smoke_platform:
-            print("  [SKIP] 网关 chat 冒烟（无已登录平台）")
+            skipped.append("网关 chat 冒烟（无已登录平台）")
+            if not as_json:
+                print(f"  [SKIP] {skipped[-1]}")
         else:
             model = "claude-sonnet-1" if smoke_platform == "workbuddy" else \
                 next(iter(svc.adapters[smoke_platform].declared_models), "")
@@ -537,7 +642,11 @@ def cmd_selftest(svc: HubService, offline: bool = False) -> int:
         if got:
             uids.add(got[0])
     check("账号纳管扫描可发现 WorkBuddy 号", len(uids) >= 1, f"发现 {len(uids)} 个唯一 uid")
-    print(f"\n自检结果：{'全部通过' if not failures else '失败 ' + ', '.join(failures)}")
+    if as_json:
+        print(json.dumps({"ok": not failures, "results": results,
+                          "failed": failures, "skipped": skipped}, ensure_ascii=False, indent=2))
+    else:
+        print(f"\n自检结果：{'全部通过' if not failures else '失败 ' + ', '.join(failures)}")
     return 0 if not failures else 1
 
 
@@ -713,10 +822,14 @@ function renderCredits(data) {
     </div>`;
   }).join('');
   const us = CACHE.usage || u;
+  const tt = us.token_today || {};
+  const tokenNote = tt.calls ? `全平台 token ${fmt(tt.in||0)}/${fmt(tt.out||0)} · ${tt.calls} 次` : '无 token 记录';
+  const xhxToday = us.xhx_today || 0;
+  const xhxNote = xhxToday ? ` · 含小浣熊 ${fmt(xhxToday)}` : '';
   document.getElementById('usage').innerHTML = [
-    ['今日', us.today, us.gains_today, '网关日志 · 今日 00:00 起'],
-    ['近 7 天', us.last7, us.gains_last7, '网关日志口径（不含非反代消耗）'],
-    ['近 30 天', us.last30, us.gains_last30, '网关日志口径（不含非反代消耗）'],
+    ['今日', us.today, us.gains_today, 'WB+小浣熊 · ' + tokenNote + xhxNote],
+    ['近 7 天', us.last7, us.gains_last7, 'WB+小浣熊反代消耗'],
+    ['近 30 天', us.last30, us.gains_last30, 'WB+小浣熊反代消耗'],
   ].map(([label,spent,gain,note]) => `<div class="usage-card"><div class="usage-label">${label}</div><div class="usage-value">-${fmt(spent)} <span style="font-size:13px;color:var(--ok)">+${fmt(gain)}</span></div><div class="usage-note">净 ${fmt((gain||0)-(spent||0))} · ${note}</div></div>`).join('');
 }
 function renderModelStatus(d) {
@@ -830,6 +943,15 @@ class LocalOnlyMixin:
                 return True
         return False
 
+    def _req_id(self) -> str:  # type: ignore[no-untyped-def]
+        """请求关联 ID：优先客户端 x-request-id，否则网关生成；用于日志串联。"""
+        import secrets
+        rid = (self.headers.get("x-request-id") or "").strip()  # type: ignore[attr-defined]
+        if not rid:
+            rid = secrets.token_hex(8)
+        self._request_id = rid[:32]  # type: ignore[attr-defined]
+        return rid[:32]
+
     def _read_body(self) -> dict[str, Any] | None:  # type: ignore[no-untyped-def]
         """读取并校验 JSON body；失败时已写出 400/413，返回 None。"""
         try:
@@ -862,10 +984,13 @@ class PanelHandler(LocalOnlyMixin, BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("content-type", "application/json; charset=utf-8")
         self.send_header("content-length", str(len(body)))
+        if getattr(self, "_request_id", ""):
+            self.send_header("x-request-id", self._request_id)
         self.end_headers()
         self.wfile.write(body)
 
     def do_GET(self) -> None:  # noqa: N802
+        self._req_id()
         if self._reject_foreign_request():
             return
         path = urlparse(self.path).path
@@ -900,12 +1025,61 @@ class PanelHandler(LocalOnlyMixin, BaseHTTPRequestHandler):
             snap = GOVERNANCE.snapshot()
             snap["rate_gate"] = read_gate_state()  # 读网关进程写入的共享文件
             self._json(snap)
+        elif path in ("/api/metrics", "/metrics"):
+            self._metrics()
         elif path == "/api/aliases":
             self._json(self.svc.get_aliases())
         else:
             self._json({"error": "not found"}, 404)
 
+    def _metrics(self) -> None:
+        """Prometheus 文本格式监控端点：路由量/成功率、并发、熔断、配置快照。"""
+        from core.auto_route import counters_snapshot
+        from core.governance import GOVERNANCE, read_gate_state
+        state = counters_snapshot()
+        counters = state.get("counters") or {}
+        lines = [
+            "# HELP multihub_requests_total 按平台/结果累计的路由请求数（不随日志轮转回退）",
+            "# TYPE multihub_requests_total counter",
+        ]
+        for plat, v in sorted(counters.items()):
+            lines.append(f'multihub_requests_total{{platform="{plat}",result="ok"}} {v.get("ok", 0)}')
+            lines.append(f'multihub_requests_total{{platform="{plat}",result="fail"}} {v.get("fail", 0)}')
+        lines += ["# HELP multihub_in_flight 当前占用槽位的请求数",
+                  "# TYPE multihub_in_flight gauge",
+                  "# HELP multihub_waiting 当前等待槽位的请求数",
+                  "# TYPE multihub_waiting gauge"]
+        for plat, v in sorted(read_gate_state().items()):
+            lines.append(f'multihub_in_flight{{platform="{plat}"}} {v.get("in_flight", 0)}')
+            lines.append(f'multihub_waiting{{platform="{plat}"}} {v.get("waiting", 0)}')
+        snap = GOVERNANCE.snapshot()
+        lines += ["# HELP multihub_platform_down 平台级熔断是否生效",
+                  "# TYPE multihub_platform_down gauge",
+                  "# HELP multihub_platform_fails 平台连续失败计数",
+                  "# TYPE multihub_platform_fails gauge"]
+        for plat, v in sorted(snap.get("platforms", {}).items()):
+            lines.append(f'multihub_platform_down{{platform="{plat}"}} {1 if v.get("disabled") else 0}')
+            lines.append(f'multihub_platform_fails{{platform="{plat}"}} {v.get("fails", 0)}')
+        # 共享状态里 enabled 可能缺失（旧网关进程写的状态文件），回退到本地快照。
+        from core.auto_route import config_snapshot
+        enabled_flag = state.get("enabled")
+        if enabled_flag is None:
+            enabled_flag = config_snapshot().get("enabled", True)
+        lines += ["# HELP multihub_auto_route_enabled 自动路由开关（网关共享状态）",
+                  "# TYPE multihub_auto_route_enabled gauge",
+                  f'multihub_auto_route_enabled {1 if enabled_flag else 0}',
+                  "# HELP multihub_config_loaded_at 网关最近一次配置热加载时间戳（秒）",
+                  "# TYPE multihub_config_loaded_at gauge",
+                  f'multihub_config_loaded_at {float(state.get("config_loaded_at") or config_snapshot().get("__loaded", 0)):.0f}']
+        body = (chr(10).join(lines) + chr(10)).encode("utf-8")
+        self.send_response(200)
+        self.send_header("content-type", "text/plain; version=0.0.4; charset=utf-8")
+        self.send_header("content-length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
     def do_POST(self) -> None:  # noqa: N802
+        self._req_id()
         path = urlparse(self.path).path
         if self._reject_foreign_request():
             return
@@ -929,22 +1103,31 @@ class GatewayHandler(LocalOnlyMixin, BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("content-type", "application/json; charset=utf-8")
         self.send_header("content-length", str(len(body)))
+        if getattr(self, "_request_id", ""):
+            self.send_header("x-request-id", self._request_id)
         self.end_headers()
         self.wfile.write(body)
 
     def do_GET(self) -> None:  # noqa: N802
+        self._req_id()
         if self._reject_foreign_request():
             return
         path = urlparse(self.path).path
         if path == "/v1/models":
             # 默认只列统一别名：客户端不必关心平台，后台自动代理 + 失败换平台。
             # 需要绑定具体平台时仍可手填 "平台/模型"（见 ALIAS_ROUTES / declared_models）。
+            # capabilities 反映「网关能否处理该请求」而非某一家上游：tools/图片请求会被
+            # 自动路由到 toolCapable 池，所以只要别名在该池有可用路由就声明 tools/vision；
+            # 池随配置热加载变化，这里也用同一份快照计算，避免硬编码导致的误导。
+            from core.auto_route import current_config
+            tool_pool = current_config().tool_capable
             models: list[dict[str, Any]] = [
-                {"id": a, "object": "model", "owned_by": "multi-ai-hub"}
+                {"id": a, "object": "model",
+                 "owned_by": "workbuddy" if a == "hy4flash-free" else "multi-ai-hub",
+                 "capabilities": ["tools", "vision"] if any(
+                     p in tool_pool for p, _ in ALIAS_ROUTES[a]) else ["text"]}
                 for a in ALIAS_ROUTES
             ]
-            # 免费模型按真实名字列出（不用别名），走 WorkBuddy 原生协议。
-            models.append({"id": "hy4flash-free", "object": "model", "owned_by": "workbuddy"})
             self._json({"object": "list", "data": models})
         elif path in ANTHROPIC_PATHS:
             self._proxy_anthropic(path, b"")
@@ -987,7 +1170,7 @@ class GatewayHandler(LocalOnlyMixin, BaseHTTPRequestHandler):
         # 统一别名 → 按能力分级 + 会话 sticky 选平台。
         # 显式前缀（workbuddy/xxx 或 平台/xxx）已在上面处理，这里只处理别名。
         model_name = payload.get("model") if isinstance(payload.get("model"), str) else ""
-        from core.auto_route import (affinity_keys, enabled as auto_enabled, filter_routes,
+        from core.auto_route import (affinity_keys, current_config, filter_routes,
                                      request_features, route_log, session_hash, should_migrate)
         from core.route_policy import get_sticky_router
         shash = session_hash(payload, self.headers.get("x-hub-session"))
@@ -998,10 +1181,13 @@ class GatewayHandler(LocalOnlyMixin, BaseHTTPRequestHandler):
             picked = ("workbuddy", model_name)
         else:
             base_routes = alias_routes(model_name)
-            if not auto_enabled():
+            cfg = current_config()
+            if not cfg.enabled:
                 base_routes = [(p, m) for p, m in base_routes if p == "workbuddy"] or base_routes
+            from core.governance import GOVERNANCE
             logged = self._logged_platforms()
-            routes = filter_routes(base_routes, feature, logged)
+            excluded = {p for p in logged if GOVERNANCE.is_platform_down(p)}
+            routes = filter_routes(base_routes, feature, logged, config=cfg, exclude=excluded)
             if routes:
                 aff = affinity_keys(payload, self.headers.get("x-hub-session"))
                 router = get_sticky_router(routes)
@@ -1029,13 +1215,14 @@ class GatewayHandler(LocalOnlyMixin, BaseHTTPRequestHandler):
                 oa_payload["tools"] = tools
             aff = affinity_keys(payload, self.headers.get("x-hub-session"))
             result = self._auto_chat(oa_payload, model_name, preferred, shash, "anthropic",
-                                     first_route=picked, aff_keys=aff)
+                                     first_route=picked, aff_keys=aff,
+                                     request_id=getattr(self, "_request_id", ""))
             err = result.get("error") or {}
             if "error" in result:
                 self._json({"type": "error", "error": {"type": "api_error",
                             "message": str(err.get("message") or err)[:300]}}, 400)
                 return
-            if not _openai_to_anthropic(result, mid).get("content"):
+            if not _has_answer_content(_openai_to_anthropic(result, mid)):
                 self._json({"type": "error", "error": {"type": "api_error",
                             "message": "上游返回空内容（可能排队）"}}, 400)
                 return
@@ -1072,7 +1259,8 @@ class GatewayHandler(LocalOnlyMixin, BaseHTTPRequestHandler):
                       platform=picked[0] if picked else "workbuddy",
                       model=str(payload.get("model") or model_name), reason=feature,
                       ok=status < 400,
-                      error_type=str((result.get("error") or {}).get("type") or "") if isinstance(result, dict) else "")
+                      error_type=str((result.get("error") or {}).get("type") or "") if isinstance(result, dict) else "",
+                      request_id=getattr(self, "_request_id", ""))
         except Exception:
             pass
         if is_stream:
@@ -1189,7 +1377,8 @@ class GatewayHandler(LocalOnlyMixin, BaseHTTPRequestHandler):
                     self.wfile.write(wn.format_sse(event, data).encode("utf-8"))
                     self.wfile.flush()
                 route_log(endpoint="anthropic", session_hash=shash, platform=platform,
-                          model=mid, reason="native-stream", ok=had_text)
+                          model=mid, reason="native-stream", ok=had_text,
+                          request_id=getattr(self, "_request_id", ""))
                 return True
         except (BrokenPipeError, ConnectionResetError):
             return True
@@ -1207,14 +1396,14 @@ class GatewayHandler(LocalOnlyMixin, BaseHTTPRequestHandler):
 
     def _auto_chat(self, payload: dict[str, Any], model: str, preferred: str | None,
                    shash: str, endpoint: str, *, first_route: tuple[str, str] | None = None,
-                   aff_keys: list[str] | None = None
+                   aff_keys: list[str] | None = None, request_id: str = ""
                    ) -> dict[str, Any]:
         """按能力分级 + 会话 sticky 路由（OpenAI 端点）。
 
         first_route 用于 Anthropic 端点已选好平台的场景（避免二次选择）。
         aff_keys 由调用方算好，保证 pick/advance 全程用同一套亲和键。
         """
-        from core.auto_route import (affinity_keys, enabled as auto_enabled, filter_routes,
+        from core.auto_route import (affinity_keys, current_config, filter_routes,
                                      has_large_image, request_features, route_log, should_migrate)
         from core.route_policy import get_sticky_router
 
@@ -1223,25 +1412,42 @@ class GatewayHandler(LocalOnlyMixin, BaseHTTPRequestHandler):
         if not routes:  # 具体平台模型名或未知别名：至少提供 WorkBuddy 回退
             routes = [(p, m) for p, m in alias_routes(normalize_alias(model))] or \
                      [("workbuddy", workbuddy_model_map().get(model, model))]
-        if not auto_enabled():
+        cfg = current_config()
+        if not cfg.enabled:
             routes = [(p, m) for p, m in routes if p == "workbuddy"] or [("workbuddy", model)]
+        from core.governance import GOVERNANCE
         logged = self._logged_platforms()
-        routes = filter_routes(routes, feature, logged)
+        # 平台级熔断：连续失败的渠道显式排除（显式 pinned 不受影响）。
+        excluded = {p for p in logged if GOVERNANCE.is_platform_down(p)}
+        routes = filter_routes(routes, feature, logged, config=cfg, exclude=excluded)
+        if not routes:
+            # 所有渠道都被平台级熔断/能力池排除时，明确报错，别返回空 {} 让客户端误判成功。
+            return {"error": {"message": "所有可用渠道暂时不可用（熔断中），请稍后重试",
+                              "type": "all_routes_unavailable", "request_id": request_id}}
         router = get_sticky_router(routes)
 
         result: dict[str, Any] = {}
-        pid, mid = first_route or router.pick(shash, logged)
+        keys = aff_keys or affinity_keys(payload)
+        pid, mid = first_route or router.pick(keys, logged)
         reason = feature if not first_route else "pinned-by-anthropic"
+        tried: list[str] = []
         for _ in range(len(routes) + 1):
             if not pid:
                 break
+            tried.append(pid)
             result = self.svc.chat(pid, mid, payload, preferred, session_key=shash)
             err = result.get("error") or {}
-            empty = "error" not in result and not _openai_to_anthropic(result, mid).get("content")
+            empty = "error" not in result and not _has_answer_content(_openai_to_anthropic(result, mid))
             ok = "error" not in result and not empty
+            transient = should_migrate(result) if "error" in result else empty
+            if ok:
+                GOVERNANCE.note_platform_success(pid)
+            elif transient:
+                GOVERNANCE.note_platform_failure(pid, str(err.get("message") or err.get("type") or "empty"))
             route_log(endpoint=endpoint, session_hash=shash, platform=pid, model=mid,
                       reason=reason, ok=ok, error_type="" if ok else str(err.get("type") or "empty_content"),
-                      usage=result.get("usage") if isinstance(result.get("usage"), dict) else None)
+                      usage=result.get("usage") if isinstance(result.get("usage"), dict) else None,
+                      request_id=request_id)
             if ok:
                 if isinstance(result.get("usage"), dict):
                     result["usage"]["routed_platform"] = pid
@@ -1252,9 +1458,17 @@ class GatewayHandler(LocalOnlyMixin, BaseHTTPRequestHandler):
                 break  # 大图片重试会重复传输，且容易再次超限；直接把错误返回给客户端
             pid, mid = router.advance(keys, logged)
             reason = "fallback"  # 之后的尝试记为失败迁移，便于观测
+        if "error" in result and isinstance(result.get("error"), dict):
+            result["error"].setdefault("tried_platforms", tried)
+            result["error"].setdefault("reason", reason)
+            if request_id:
+                result["error"].setdefault("request_id", request_id)
         return result
 
     def do_POST(self) -> None:  # noqa: N802
+        self._req_id()
+        from core.auto_route import reload_config
+        reload_config()  # 每个请求热加载：改配置无需重启网关
         if self._reject_foreign_request():
             return
         path = urlparse(self.path).path
@@ -1287,10 +1501,16 @@ class GatewayHandler(LocalOnlyMixin, BaseHTTPRequestHandler):
             result = self.svc.chat(platform, real_model, payload, preferred, session_key=shash)
             route_log(endpoint="openai", session_hash=shash, platform=platform, model=real_model,
                       reason="pinned", ok="error" not in result,
+                      request_id=getattr(self, "_request_id", ""),
                       error_type=str((result.get("error") or {}).get("type") or ""))
         else:
             result = self._auto_chat(payload, model, preferred, shash, "openai")
-        status = 400 if "error" in result else 200
+        if not result or (isinstance(result, dict) and "error" not in result
+                          and not result.get("choices") and not result.get("content")):
+            result = {"error": {"message": "网关未返回可用结果，请稍后重试",
+                                "type": "empty_response", "request_id": getattr(self, "_request_id", "")}}
+        status = 503 if str((result.get("error") or {}).get("type")) in (
+            "all_routes_unavailable", "empty_response") else (400 if "error" in result else 200)
         self._json(result, status)
 
 
@@ -1300,11 +1520,14 @@ def main(argv: list[str] | None = None) -> int:
     sub = parser.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("status")
     p.add_argument("--service", action="store_true", help="同时检查面板/网关服务是否存活")
+    sub.add_parser("config-check")  # 校验配置/状态文件结构
     p = sub.add_parser("selftest")
+    p.add_argument("--json", action="store_true", help="结构化 JSON 输出，便于监控接入")
     p.add_argument("--offline", action="store_true", help="跳过联网 chat 冒烟（不消耗额度）")
     p = sub.add_parser("probe")
     p.add_argument("--platform", help="只探测指定平台（默认探测所有已登录平台）")
     sub.add_parser("sync")  # 自动识别并纳管所有平台账号到签到/网关/面板
+    sub.add_parser("session-sync")  # 客户端重登后：把新令牌同步到网关池+签到快照
     p = sub.add_parser("checkin")
     p.add_argument("--platform")
     p = sub.add_parser("serve")
@@ -1316,12 +1539,16 @@ def main(argv: list[str] | None = None) -> int:
     svc = build_service()
     if args.cmd == "status":
         cmd_status(svc, service=args.service)
+    elif args.cmd == "config-check":
+        return cmd_config_check()
     elif args.cmd == "selftest":
-        return cmd_selftest(svc, offline=args.offline)
+        return cmd_selftest(svc, offline=args.offline, as_json=args.json)
     elif args.cmd == "probe":
         return cmd_probe(svc, platform=args.platform)
     elif args.cmd == "sync":
         cmd_sync(svc)
+    elif args.cmd == "session-sync":
+        return cmd_session_sync()
     elif args.cmd == "checkin":
         cmd_checkin(svc, args.platform)
     elif args.cmd == "serve":

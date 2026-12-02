@@ -5,10 +5,8 @@
 升级客户端后能提前发现漂移，配合 hub.py probe 主动验证是否仍可用。
 
 版本来源都是本机安装目录的标准文件（只读，不联网）：
-- Qoder: resources/build-manifest.json → productVersion
 - Trae:  resources/app/product.json → appVersion
-- Loomy: resources/app.asar.unpacked/package.json → version
-- QwenWork / 小浣熊: 安装路径不固定，找不到就如实标注"未知"
+- QwenWork / 小浣熊 / WorkBuddy: 安装路径不固定，找不到就如实标注"未知"
 
 协议侧适配的版本值集中声明在这里，与 protocols.py 的请求头保持一致；
 未来客户端升级导致某个头必须改时，只需改这里的常量 + protocols.py 对应一行。
@@ -29,9 +27,7 @@ CONFIG_FILE = ROOT / "config" / "versions.json"
 
 # 协议层适配的版本（当前请求头实际使用的值）。COSy 版本参与签名，改动需同步 probe_models。
 ADAPTED: dict[str, dict[str, str]] = {
-    "qoder-intl": {"client": "0.5.x", "cosy": "1.1.38"},
     "qwenwork": {"client": "1.0.4", "cosy": "1.1.32"},
-    "loomy": {"client": "0.9.39"},
     "xiaohuanxiong": {"client": "v1.0.0"},
     "traework": {"client": "0.1.56", "build": "20260820"},
     "workbuddy": {},  # 原生协议层，不依赖声明性版本头
@@ -39,19 +35,10 @@ ADAPTED: dict[str, dict[str, str]] = {
 
 # 本机版本文件探测规则：(候选安装根目录 glob, 相对版本文件, 版本字段)
 _PROBES: dict[str, list[tuple[str, str, str]]] = {
-    "qoder-intl": [
-        (r"C:\Program Files\Qoder", "resources/build-manifest.json", "productVersion"),
-        (r"%LOCALAPPDATA%\Programs\Qoder", "resources/build-manifest.json", "productVersion"),
-        (r"D:\software\Qoder", "resources/build-manifest.json", "productVersion"),
-    ],
     "traework": [
         (r"C:\Program Files\Trae CN", "resources/app/product.json", "appVersion"),
         (r"%LOCALAPPDATA%\Programs\Trae CN", "resources/app/product.json", "appVersion"),
         (r"D:\software\Trae CN", "resources/app/product.json", "appVersion"),
-    ],
-    "loomy": [
-        (r"%PUBLIC%\Loomy\*", "resources/app.asar.unpacked/package.json", "version"),
-        (r"D:\software\loomy", "resources/app.asar.unpacked/package.json", "version"),
     ],
 }
 

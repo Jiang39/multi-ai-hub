@@ -156,6 +156,178 @@ def sync_workbuddy() -> dict[str, Any]:
     return report
 
 
+def _atomic_write_json(path: Path, data: dict[str, Any]) -> None:
+    """原子写 JSON，避免客户端/网关读到半个文件。临时名含 pid+uuid 防并发踩踏。"""
+    import os
+    import uuid
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.{uuid.uuid4().hex}.sync.tmp")
+    try:
+        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp.replace(path)
+    finally:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def _newer(a: Any, b: Any) -> bool:
+    """a 的 refreshExpiresAt 是否严格新于 b（毫秒时间戳）。"""
+    av = a.get("refreshExpiresAt") if isinstance(a, dict) else None
+    bv = b.get("refreshExpiresAt") if isinstance(b, dict) else None
+    av = av if isinstance(av, (int, float)) else 0
+    bv = bv if isinstance(bv, (int, float)) else 0
+    return av > bv
+
+
+def _should_sync_token(client_auth: Any, existing_auth: Any) -> bool:
+    """客户端令牌是否应覆盖已有令牌。
+
+    只在客户端 refreshExpiresAt 不早于已有令牌、且 accessToken/refreshToken 不同才覆盖；
+    避免旧客户端登录态把池里更新的令牌打回去（会造成 401 登录失效）。
+    """
+    c = client_auth if isinstance(client_auth, dict) else {}
+    e = existing_auth if isinstance(existing_auth, dict) else {}
+    if _newer(e, c):
+        return False  # 已有令牌更新，绝不回退
+    c_access = c.get("accessToken")
+    e_access = e.get("accessToken")
+    c_refresh = c.get("refreshToken")
+    e_refresh = e.get("refreshToken")
+    # access 相同且 refresh 也没变（或客户端没有 refresh）才跳过；
+    # 只轮换 refresh token 时也必须覆盖，否则旧 refresh 到期后 401。
+    if c_access and c_access == e_access and (not c_refresh or c_refresh == e_refresh):
+        return False
+    return bool(c_access or c_refresh)
+
+
+def _sync_one_client_session(sg: Any, client: dict[str, Any],
+                             report: dict[str, Any]) -> None:
+    """把一个客户端登录态的新令牌同步到对应网关池和签到快照。"""
+    got = _pool_payload(sg, client)
+    if not got:
+        return
+    uid, payload = got
+    short = uid[:8]
+    cauth = client.get("auth") or {}
+    client_access = payload["auth"]["accessToken"]
+    client_refresh = payload["auth"]["refreshToken"]
+
+    # 1) 网关池
+    pool_path = POOL_DIR / f"pool-{short}.info"
+    if pool_path.exists():
+        try:
+            pool = json.loads(pool_path.read_text(encoding="utf-8-sig"))
+            pa = pool.get("auth") or {}
+            if _should_sync_token(cauth, pa):
+                pa["accessToken"] = client_access
+                pa["refreshToken"] = client_refresh
+                for k in ("expiresAt", "refreshExpiresAt", "domain"):
+                    if k in cauth:
+                        pa[k] = cauth[k]
+                pool["auth"] = pa
+                _atomic_write_json(pool_path, pool)
+                report["synced"].append(f"pool:{short}")
+            else:
+                report["skipped"].append(f"pool:{short}(已是最新)")
+        except Exception as e:
+            report["errors"].append(f"池写入失败 {short}: {type(e).__name__}")
+    else:
+        report["skipped"].append(f"pool:{short}(不存在)")
+
+    # 2) 签到快照：找 uid 匹配的已绑定账号
+    try:
+        reg = sg.load_registry()
+        accounts = reg.get("accounts", [])
+    except Exception:
+        accounts = []
+    found_snapshot = False
+    for entry in accounts:
+        if str(entry.get("uid")) != uid:
+            continue
+        found_snapshot = True
+        snap_path = Path(sg.credential_path(entry))
+        if not snap_path.exists():
+            continue
+        try:
+            snap = json.loads(snap_path.read_text(encoding="utf-8-sig"))
+            sa = snap.get("auth") or {}
+            if _should_sync_token(cauth, sa):
+                sa["accessToken"] = client_access
+                sa["refreshToken"] = client_refresh
+                for k in ("expiresAt", "refreshExpiresAt", "expiresIn",
+                          "refreshExpiresIn", "lastRefreshTime", "tokenType",
+                          "sessionState", "domain"):
+                    if k in cauth:
+                        sa[k] = cauth[k]
+                snap["auth"] = sa
+                _atomic_write_json(snap_path, snap)
+                report["synced"].append(f"snapshot:{entry.get('name', short)}")
+            else:
+                report["skipped"].append(f"snapshot:{entry.get('name', short)}(已是最新)")
+        except Exception as e:
+            report["errors"].append(f"快照写入失败 {short}: {type(e).__name__}")
+    if not found_snapshot:
+        report["skipped"].append(f"snapshot:{short}(未绑定，可由 sync 纳管)")
+
+
+def sync_client_session() -> dict[str, Any]:
+    """把客户端所有已知登录态的新令牌同步到网关池和签到快照。
+
+    遍历历史快照、网关池文件与桌面端当前登录态，按 uid 去重取 refresh
+    有效期最新的那份。只覆盖不比目标更旧的令牌，不做令牌轮换。
+    """
+    sg = _signin_module()
+    report: dict[str, Any] = {"synced": [], "skipped": [], "errors": []}
+    try:
+        sources: list[tuple[str, dict[str, Any]]] = []
+        # 已绑定账号的快照（每个账号的最新客户端登录态来源）
+        try:
+            reg = sg.load_registry()
+            for entry in reg.get("accounts", []):
+                path = sg.credential_path(entry)
+                if Path(path).exists():
+                    sources.append((f"快照:{entry.get('name', '')}", sg.load_session(path)))
+        except Exception:
+            pass
+        # 网关池文件（CLI 可能直接刷新写入池，必须作为来源参与去重取最新）
+        for p in sorted(POOL_DIR.glob("pool-*.info")):
+            try:
+                sources.append((f"池:{p.stem[5:13]}", json.loads(p.read_text(encoding="utf-8-sig"))))
+            except (OSError, ValueError):
+                continue
+        # 桌面端当前登录
+        try:
+            auth_file, _ = sg.find_auth_file()
+            if auth_file and Path(auth_file).exists():
+                sources.append(("客户端当前登录", sg.load_session(auth_file)))
+        except Exception:
+            pass
+        if not sources:
+            report["errors"].append("未找到客户端登录态")
+            return report
+        # 按 uid 去重，取 refreshExpiresAt 最新的那份
+        by_uid: dict[str, dict[str, Any]] = {}
+        for _label, session in sources:
+            got = _pool_payload(sg, session)
+            if not got:
+                continue
+            uid, _payload = got
+            old = by_uid.get(uid)
+            old_exp = ((old.get("auth") or {}).get("refreshExpiresAt") or 0) if old else 0
+            new_exp = (session.get("auth") or {}).get("refreshExpiresAt") or 0
+            if not isinstance(new_exp, (int, float)):
+                new_exp = 0
+            if old and old_exp >= new_exp:
+                continue
+            by_uid[uid] = session
+        for session in by_uid.values():
+            _sync_one_client_session(sg, session, report)
+    except Exception as e:
+        report["errors"].append(f"会话同步失败: {type(e).__name__}")
+    return report
+
+
 def sync_all(svc: Any) -> dict[str, Any]:
     """全平台纳管：WorkBuddy 做池+签到同步，其余平台报告当前账号。"""
     report = sync_workbuddy()

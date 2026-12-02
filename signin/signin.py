@@ -434,6 +434,32 @@ def _windows_registry_runtimes():
                 continue
 
 
+def _versioned_app_runtime(launcher):
+    """客户端升级为版本化目录后，versions/<ver>/WorkBuddy-app.exe 才是 Electron 本体。
+
+    helper 需要能执行 `-e <js>` 的 Electron 可执行文件，启动器不具备该能力，
+    因此优先返回 versions 下版本号最高的 app.exe；找不到时返回 None 让调用方回退。
+    """
+    base = os.path.dirname(launcher)
+    vdir = os.path.join(base, "versions")
+    if not os.path.isdir(vdir):
+        return None
+    best = None
+    try:
+        names = os.listdir(vdir)
+    except OSError:
+        return None
+    for name in names:
+        app = os.path.join(vdir, name, "WorkBuddy-app.exe")
+        if not os.path.isfile(app):
+            continue
+        digits = [int(x) for x in re.findall(r"\d+", name)[:3]]
+        key = tuple(digits) if digits else (0,)
+        if best is None or key > best[0]:
+            best = (key, app)
+    return best[1] if best else None
+
+
 def find_workbuddy_runtime():
     override = os.environ.get("WORKBUDDY_EXE")
     if override:
@@ -454,12 +480,15 @@ def find_workbuddy_runtime():
                       for root in ("/Applications", os.path.join(home, "Applications"))]
     for path in candidates:
         if path and os.path.isfile(path) and (os.name == "nt" or os.access(path, os.X_OK)):
-            return os.path.abspath(path)
+            # 版本化安装：用 Electron 本体而非启动器，否则 helper 无法执行 JS。
+            versioned = _versioned_app_runtime(path) if sys.platform == "win32" else None
+            return os.path.abspath(versioned or path)
     if sys.platform == "win32":
         with closing(_windows_registry_runtimes()) as entries:
             registered = next(entries, None)
         if registered:
-            return registered
+            versioned = _versioned_app_runtime(registered)
+            return versioned or registered
     raise AuthError("RUNTIME_NOT_FOUND")
 
 

@@ -53,10 +53,110 @@ def _capability(key: str, default: frozenset[str]) -> frozenset[str]:
     return default
 
 
-TOOL_CAPABLE = _capability("toolCapable", frozenset({"workbuddy", "xiaohuanxiong"}))
-PLAIN_CAPABLE = _capability("plainCapable",
-                            frozenset({"workbuddy", "xiaohuanxiong", "traework", "qwenwork", "qoder-intl"}))
+DEFAULT_TOOL_CAPABLE = frozenset({"workbuddy", "xiaohuanxiong"})
+DEFAULT_PLAIN_CAPABLE = frozenset({"workbuddy", "xiaohuanxiong", "traework", "qwenwork"})
 NATIVE_SSE = frozenset({"workbuddy"})                          # 只有 WorkBuddy 原生返回 Anthropic SSE
+
+
+class RouteConfig:
+    """一次热加载的不可变快照；请求链路全程引用它，避免并发改全局导致选路漂移。"""
+
+    __slots__ = ("enabled", "tool_capable", "plain_capable", "stream_mode", "loaded_at")
+
+    def __init__(self, enabled: bool, tool_capable: frozenset[str],
+                 plain_capable: frozenset[str], stream_mode: str, loaded_at: float) -> None:
+        object.__setattr__(self, "enabled", enabled)
+        object.__setattr__(self, "tool_capable", tool_capable)
+        object.__setattr__(self, "plain_capable", plain_capable)
+        object.__setattr__(self, "stream_mode", stream_mode)
+        object.__setattr__(self, "loaded_at", loaded_at)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        raise AttributeError("RouteConfig 不可修改")
+
+
+METRICS_STATE_FILE = ROOT / "data" / "metrics-state.json"
+_METRICS_LOCK = threading.Lock()
+
+
+def _write_metrics_state(counters: dict[str, Any], loaded_at: float, enabled: bool = True) -> None:
+    """网关写累计计数/配置加载时间/自动路由开关，供面板 /api/metrics 读取。
+
+    进程内加锁避免并发 reload 与 route_log 互相覆盖；跨进程用 pid 唯一临时名 + replace，
+    避免半文件被读到。
+    """
+    with _METRICS_LOCK:
+        try:
+            METRICS_STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+            tmp = METRICS_STATE_FILE.with_name(
+                f"{METRICS_STATE_FILE.name}.{__import__('os').getpid()}.{__import__('uuid').uuid4().hex}.tmp")
+            tmp.write_text(json.dumps({"counters": counters, "config_loaded_at": loaded_at,
+                                       "enabled": bool(enabled)}, ensure_ascii=False), encoding="utf-8")
+            tmp.replace(METRICS_STATE_FILE)
+        except OSError:
+            pass
+
+
+def _load_config() -> RouteConfig:
+    """只读 config/auto-route.json 构造一份新快照。"""
+    tool = _capability("toolCapable", DEFAULT_TOOL_CAPABLE)
+    plain = _capability("plainCapable", DEFAULT_PLAIN_CAPABLE)
+    stream_mode = ""
+    cfg = ROOT / "config" / "auto-route.json"
+    if cfg.exists():
+        try:
+            d = json.loads(cfg.read_text(encoding="utf-8-sig"))
+            if isinstance(d, dict):
+                stream_mode = str(d.get("streamMode") or "")
+        except (OSError, ValueError):
+            pass
+    return RouteConfig(enabled(), tool, plain, stream_mode, __import__("time").time())
+
+
+_CONFIG: RouteConfig = _load_config()
+_COUNTERS: dict[str, Any] = {}
+
+
+def reload_config() -> RouteConfig:
+    """热加载配置：返回不可变快照。
+
+    只有配置内容真正变化时才写 metrics 状态文件——网关每请求都会调用本函数，
+    无条件写盘会让每次请求多一次全量序列化+原子替换（Windows 上尤其明显）。
+    """
+    global _CONFIG
+    new = _load_config()
+    old = _CONFIG
+    signature = lambda c: (c.enabled, c.tool_capable, c.plain_capable, c.stream_mode)
+    if old is None or signature(old) != signature(new):
+        _CONFIG = new
+        _write_metrics_state(_COUNTERS, new.loaded_at, new.enabled)
+    return _CONFIG
+
+
+def current_config() -> RouteConfig:
+    """返回当前生效的不可变快照，请求链路取一次后全程复用。"""
+    return _CONFIG
+
+
+def config_snapshot() -> dict[str, Any]:
+    """只读返回最近一次热加载配置的字典视图（供面板/自检展示）。"""
+    c = _CONFIG
+    return {"enabled": c.enabled, "streamMode": c.stream_mode,
+            "toolCapable": sorted(c.tool_capable), "plainCapable": sorted(c.plain_capable),
+            "__loaded": c.loaded_at}
+
+
+def counters_snapshot() -> dict[str, Any]:
+    """读取网关持久化的单调累计计数（不随日志轮转回退）。"""
+    try:
+        if METRICS_STATE_FILE.exists():
+            d = json.loads(METRICS_STATE_FILE.read_text(encoding="utf-8"))
+            if isinstance(d, dict):
+                return d
+    except (OSError, ValueError):
+        pass
+    return {"counters": {}, "config_loaded_at": 0, "enabled": _CONFIG.enabled}
+
 
 # 排队/限流信号特征（迁移到其他平台）
 _MIGRATE_HINTS = ("rate", "limit", "429", "overload", "isqueued", "10605", "resource_limit",
@@ -64,10 +164,13 @@ _MIGRATE_HINTS = ("rate", "limit", "429", "overload", "isqueued", "10605", "reso
 
 
 def route_log(*, endpoint: str, session_hash: str, platform: str, model: str,
-              reason: str, ok: bool, error_type: str = "", usage: dict[str, Any] | None = None) -> None:
+              reason: str, ok: bool, error_type: str = "", usage: dict[str, Any] | None = None,
+              request_id: str = "") -> None:
     """追加一条脱敏路由记录；失败不影响主流程。"""
     rec = {"ts": __import__("time").strftime("%Y-%m-%dT%H:%M:%S"),
+           "level": "INFO" if ok else "ERROR",
            "endpoint": endpoint, "session": session_hash[:16], "platform": platform,
+           "request_id": request_id[:32],
            "model": model, "reason": reason, "ok": bool(ok)}
     if error_type:
         rec["error_type"] = error_type[:60]
@@ -84,6 +187,11 @@ def route_log(*, endpoint: str, session_hash: str, platform: str, model: str,
             _rotate_log_if_needed()
             with LOG_FILE.open("a", encoding="utf-8") as f:
                 f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+            # 单调累计计数：不随日志轮转回退，供 /api/metrics 的 counter 使用。
+            slot = _COUNTERS.setdefault(platform, {"calls": 0, "ok": 0, "fail": 0})
+            slot["calls"] += 1
+            slot["ok" if ok else "fail"] += 1
+            _write_metrics_state(_COUNTERS, _CONFIG.loaded_at, _CONFIG.enabled)
     except OSError:
         pass
 
@@ -273,11 +381,24 @@ def has_large_image(payload: dict[str, Any], threshold: int = 2 * 1024 * 1024) -
 
 
 def filter_routes(routes: list[tuple[str, str]], feature: str,
-                  logged: set[str] | None = None) -> list[tuple[str, str]]:
-    """按请求特征与已登录平台过滤候选渠道，保持原顺序。"""
-    allowed = TOOL_CAPABLE if feature == "tools" else PLAIN_CAPABLE
-    out = [(p, m) for p, m in routes if p in allowed and (logged is None or p in logged)]
-    return out or [(p, m) for p, m in routes if p in allowed] or list(routes)
+                  logged: set[str] | None = None, *,
+                  config: "RouteConfig | None" = None,
+                  exclude: set[str] | None = None) -> list[tuple[str, str]]:
+    """按请求特征与已登录平台过滤候选渠道，保持原顺序。
+
+    - config：一次请求取一次的不可变配置快照；None 时退回当前快照。
+    - exclude：显式剔除的平台（如平台级熔断）；即使回退也不放回来。
+    - 回退只取消 logged 限制，不放宽能力池，也不绕过 exclude。
+    """
+    cfg = config or _CONFIG
+    allowed = cfg.tool_capable if feature == "tools" else cfg.plain_capable
+    excluded = exclude or set()
+    out = [(p, m) for p, m in routes
+           if p in allowed and p not in excluded and (logged is None or p in logged)]
+    if out:
+        return out
+    # 没有已登录/可用的候选时，退回全部能力池，但仍尊重能力池与熔断排除。
+    return [(p, m) for p, m in routes if p in allowed and p not in excluded]
 
 
 def should_migrate(result: dict[str, Any]) -> bool:

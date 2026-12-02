@@ -1,16 +1,11 @@
 #!/usr/bin/env python3
-"""只读探测三家账号的模型权限：Qoder 国际版 / Loomy / 小浣熊。
+"""只读探测各平台账号的模型权限。
 
 只调各家的「模型列表」接口，不发聊天请求、不签到、不写任何状态文件。
 令牌从本机登录态即时解密/读取，仅在内存里用于本次请求，绝不打印。
 
 输出示例：
-  [Qoder 国际版] uid=xxxx  HTTP 200  12 个模型
-    deepseek: DeepSeek-V4-Pro, DeepSeek-Flash   ✓
-    glm:      GLM-5.3                          ✓
-    kimi:     Kimi-K3                          ✓
-
-用法：python probe_models.py [qoder|loomy|xhx]（不传则三家都查）
+用法：python probe_models.py [xhx|qwenwork|trae]（不传则全部都查）
 """
 
 from __future__ import annotations
@@ -35,7 +30,7 @@ ROOT = Path(__file__).resolve().parent
 TARGETS = ("deepseek", "glm", "kimi")
 TIMEOUT = 20
 
-# ----------------------------------------------------------------- DPAPI（Qoder 登录态解密）
+# ----------------------------------------------------------------- DPAPI（登录态解密）
 class _DataBlob(ctypes.Structure):
     _fields_ = [("cbData", ctypes.c_ulong), ("pbData", ctypes.POINTER(ctypes.c_char))]
 
@@ -102,57 +97,6 @@ def _decrypt_gcm_cng(key: bytes, nonce: bytes, blob: bytes) -> bytes:
             bcrypt.BCryptCloseAlgorithmProvider(h_alg, 0)
 
 
-def qoder_session() -> dict[str, Any]:
-    appdata = Path(os.environ.get("APPDATA", ""))
-    roots = sorted(glob.glob(str(appdata / "com.qoder.app.stable*")), key=os.path.getmtime, reverse=True)
-    if not roots:
-        raise RuntimeError("未找到 Qoder 国际版登录目录 com.qoder.app.stable")
-    root = Path(roots[0])
-    raw = (root / "auth.v1.dat").read_bytes()
-    if raw[:3] != b"v10":
-        raise RuntimeError("auth.v1.dat 格式未知（不是 v10 信封）")
-    state = json.loads((root / "Local State").read_text(encoding="utf-8"))
-    crypt = state.get("os_crypt")
-    if not isinstance(crypt, dict):
-        raise RuntimeError("Local State 缺少 os_crypt")
-    key_blob = base64.b64decode(crypt.get("encrypted_key") or "")
-    if key_blob[:5] != b"DPAPI":
-        raise RuntimeError("os_crypt.encrypted_key 结构变了")
-    key = _dpapi_unprotect(key_blob[5:])
-    plain = _decrypt_gcm_cng(key, raw[3:15], raw[15:])
-    sess = json.loads(plain.decode("utf-8"))
-    if not sess.get("token"):
-        raise RuntimeError("解密成功但没有 token")
-    user = sess.get("user") if isinstance(sess.get("user"), dict) else {}
-    machine_path = root / "auth.machine-id"
-    machine_id = machine_path.read_text(encoding="utf-8").strip() if machine_path.exists() else ""
-    return {
-        "token": sess["token"],
-        "uid": str(user.get("id") or sess.get("uid") or sess.get("userId") or ""),
-        "name": str(user.get("name") or sess.get("nickname") or sess.get("name") or ""),
-        "email": str(user.get("email") or ""),
-        "machine_id": machine_id,
-        "root": str(root),
-    }
-
-
-def loomy_session() -> dict[str, Any]:
-    base = Path(os.environ.get("PUBLIC", r"C:\Users\Public")) / "Loomy"
-    files = sorted(base.glob("*/userData/auth-session.json"), key=lambda p: p.stat().st_mtime, reverse=True)
-    if not files:
-        raise RuntimeError("未找到 Loomy auth-session.json")
-    doc = json.loads(files[0].read_text(encoding="utf-8-sig"))
-    session = str(doc.get("session") or "")
-    if not session:
-        raise RuntimeError("Loomy session 为空")
-    return {
-        "token": session,
-        "uid": str(doc.get("userid") or ""),
-        "name": str(doc.get("phone") or doc.get("userid") or "Loomy"),
-        "source": str(files[0]),
-    }
-
-
 def xhx_session() -> dict[str, Any]:
     p = Path.home() / ".office-raccoon" / "agent" / "config" / "auth.json"
     if not p.exists():
@@ -185,7 +129,7 @@ def http_get(url: str, headers: dict[str, str], label: str) -> tuple[int, Any]:
         raise RuntimeError(f"{label} 请求失败: {e}") from e
 
 
-# ----------------------------------------------------------------- Qoder COSY 签名（按 CN 版通用算法尝试）
+# ----------------------------------------------------------------- COSY 签名（QwenWork 沿用该通用算法）
 QODER_RSA_PEM = """-----BEGIN PUBLIC KEY-----
 MIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQDA8iMH5c02LilrsERw9t6Pv5Nc
 4k6Pz1EaDicBMpdpxKduSZu5OANqUq8er4GM95omAGIOPOh+Nx0spthYA2BqGz+l
@@ -256,10 +200,6 @@ def _cosy_auth(sess: dict[str, Any], url: str, body: str = "") -> dict[str, str]
     }
 
 
-def qoder_headers(sess: dict[str, Any], url: str) -> dict[str, str]:
-    return _cosy_auth(sess, url)
-
-
 # ----------------------------------------------------------------- QwenWork
 def qwenwork_session() -> dict[str, Any]:
     import glob as _glob
@@ -321,7 +261,7 @@ def qwenwork_headers(sess: dict[str, Any], url: str) -> dict[str, str]:
 
 
 def _qwen_cosy(sess: dict[str, Any], url: str, req_id: str, base: dict[str, str]) -> dict[str, str]:
-    """QwenWork 用 1.1.32 版本的 COSY 签名，复用与 Qoder 相同的 AES+RSA+MD5 算法。"""
+    """QwenWork 用 1.1.32 版本的 COSY 签名（AES+RSA+MD5）。"""
     import base64 as b64
     import hashlib
     import time
@@ -375,9 +315,6 @@ def parse_models(payload: Any, platform: str) -> list[str]:
         data = payload.get("data") if isinstance(payload, dict) else None
         scene = (data or payload).get("qwork") if isinstance((data or payload), dict) else None
         rows = scene if isinstance(scene, list) else []
-    elif platform == "qoder":
-        # Qoder：顶层 {"chat": [...]}，enable 是 UI 开关不代表权限
-        rows = payload.get("chat", []) if isinstance(payload, dict) else []
     elif platform == "xhx":
         # 小浣熊：data.categories[].models[]
         data = payload.get("data") if isinstance(payload, dict) else None
@@ -385,7 +322,7 @@ def parse_models(payload: Any, platform: str) -> list[str]:
         for cat in cats:
             if isinstance(cat, dict) and isinstance(cat.get("models"), list):
                 rows.extend(cat["models"])
-    else:  # loomy：data[]
+    else:  # 其它平台：data[]
         data = payload.get("data") if isinstance(payload, dict) else payload
         rows = data if isinstance(data, list) else []
 
@@ -403,20 +340,12 @@ def parse_models(payload: Any, platform: str) -> list[str]:
             name = str(r.get("display_name") or "")
             key = str(r.get("key") or "")
             out.append(name if any(t in name.lower() for t in ("deepseek", "glm", "kimi")) else (key or name))
-        elif platform == "qoder":
-            name = str(r.get("display_name") or r.get("name") or r.get("key") or "")
-            if name:
-                out.append(name)
         elif platform == "xhx":
             if r.get("visible") is False:
                 continue
             name = str(r.get("name") or r.get("model_name") or "")
             if name:
                 out.append(name)
-        else:  # loomy
-            mid = str(r.get("id") or "")
-            if mid:
-                out.append(mid)
     return [m for m in out if m]
 
 
@@ -426,33 +355,6 @@ def report(platform: str, uid: str, status: int, models: list[str], detail: str 
         hits = [m for m in models if target in m.lower()]
         flag = "✓" if hits else "✗"
         print(f"  {target:9s} {flag} {', '.join(hits) if hits else '未发现'}")
-
-
-def probe_qoder() -> None:
-    sess = qoder_session()
-    url = "https://api3.qoder.sh/algo/api/v2/model/list?Encode=1"
-    status, payload = http_get(url, qoder_headers(sess, url), "Qoder 模型列表")
-    models = parse_models(payload, "qoder")
-    hint = ""
-    if status != 200:
-        raw = payload.get("_raw", "")
-        hint = f"  （响应片段：{raw[:120]}）"
-    report("Qoder 国际版", sess["uid"], status, models, hint)
-
-
-def probe_loomy() -> None:
-    sess = loomy_session()
-    token, trace, span = sess["token"], uuid.uuid4().hex, uuid.uuid4().hex[:16]
-    headers = {
-        "Accept": "application/json",
-        "Authorization": f"Bearer {token}",
-        "token": token,
-        "traceparent": f"00-{trace}-{span}-01",
-        "loomy-version": "0.9.38",
-        "X-Loomy-Request-Purpose": "chat.message",
-    }
-    status, payload = http_get("https://loomyad.xunfei.cn/api/v1/models", headers, "Loomy 模型列表")
-    report("Loomy", sess["uid"], status, parse_models(payload, "loomy"))
 
 
 def probe_xhx() -> None:
@@ -491,13 +393,11 @@ def main() -> int:
             pass
     which = sys.argv[1] if len(sys.argv) > 1 else "all"
     probes = {
-        "qoder": probe_qoder,
         "qwenwork": probe_qwenwork,
-        "loomy": probe_loomy,
         "xhx": probe_xhx,
     }
     if which not in ("all", *probes):
-        print(f"未知参数：{which}（可选 all/qoder/qwenwork/loomy/xhx）")
+        print(f"未知参数：{which}（可选 all/qwenwork/xhx）")
         return 2
     print(f"只读模型权限探测  {datetime.now(timezone(timedelta(hours=8))).strftime('%Y-%m-%d %H:%M:%S')}  （不发聊天、不签到）\n")
     for name, fn in probes.items():

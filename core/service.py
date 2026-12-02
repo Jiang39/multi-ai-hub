@@ -87,7 +87,7 @@ class HubService:
         for row in rows:
             if row.get("ok"):
                 slot[row["key"]] = row["remain"]
-        write_json(SNAPSHOT_FILE, history)
+        write_json(SNAPSHOT_FILE, history, backup=True)
 
         return {
             "at": datetime.now(TZ_CN).strftime("%Y-%m-%d %H:%M:%S"),
@@ -107,7 +107,7 @@ class HubService:
             by_day = dict(g.get("by_day") or {})
         except Exception:
             by_day = {}
-        # 新框架 hub.py checkin 的收益（Qoder/Trae/小浣熊等）
+        # 新框架 hub.py checkin 的收益（Trae/小浣熊等）
         for line in self._read_signin_log():
             d = str(line.get("at", ""))[:10]
             if not d or line.get("status") not in ("CLAIMED", "ALREADY", "OK"):
@@ -127,20 +127,49 @@ class HubService:
         return {"today": 0.0, "d7": 0.0, "d30": 0.0, "note": "用量统计待网关接入后启用"}
 
     def usage(self) -> dict[str, Any]:
-        """近 7/30 天用量：复用 WorkBuddy 网关日志的真实按日统计。"""
+        """近 7/30 天消耗：WorkBuddy 网关日志 + 小浣熊积分流水合并，token 口径来自 route-log。"""
         try:
             wb = wb_module()
             u = wb.usage_stats()
             g = self.today_gains()  # 与面板今日签到同源（含非 WorkBuddy 平台）
-            by_day = g.get("byDay") or {}
-            g7 = sum(v for d, v in by_day.items() if self._within(d, 7))
-            g30 = sum(v for d, v in by_day.items() if self._within(d, 30))
+            gb = g.get("byDay") or {}
+            g7 = sum(v for d, v in gb.items() if self._within(d, 7))
+            g30 = sum(v for d, v in gb.items() if self._within(d, 30))
+            # 用户只使用反代、不使用小浣熊客户端，bills 流水即网关消耗，可与 WB 合并。
+            try:
+                import importlib
+                protocols = importlib.import_module("core.protocols")
+                xhx = protocols.xiaohuanxiong_usage()
+                xhx_by_day = xhx.get("by_day", {}) if xhx.get("ok") else {}
+            except Exception:
+                xhx_by_day = {}
+            wb_by_day = u.get("by_day", {}) or {}
+            merged: dict[str, float] = {}
+            for day, value in {**wb_by_day}.items():
+                merged[day] = merged.get(day, 0.0) + float(value or 0)
+            for day, value in xhx_by_day.items():
+                merged[day] = merged.get(day, 0.0) + float(value or 0)
+            merged = {k: round(v, 2) for k, v in sorted(merged.items())}
+            today = datetime.now(TZ_CN).date().isoformat()
+
+            def window(days: int) -> float:
+                return round(sum(v for d, v in merged.items()
+                                 if 0 <= (datetime.now(TZ_CN).date()
+                                          - datetime.strptime(d, "%Y-%m-%d").date()).days < days), 2)
+
+            # token 用量仅作参考展示（各平台计价不同，不换算成 credit）。
+            pu = self.platform_usage().get("window", {}).get("today") or {}
+            token_today = {k: pu.get(k, 0) for k in ("calls", "in", "out")}
             return {
-                "today": u.get("today", 0.0), "last7": u.get("last7", 0.0),
-                "last30": u.get("last30", 0.0), "by_day": u.get("by_day", {}),
+                "today": round(merged.get(today, 0.0), 2),
+                "last7": window(7), "last30": window(30), "by_day": merged,
                 "gains_today": g.get("today", 0.0), "gains_last7": round(g7, 2),
                 "gains_last30": round(g30, 2),
-                "note": "消耗来自网关日志（仅反代流量，可能低于官方周期已用）；签到收益来自签到记录",
+                "token_today": token_today,
+                "xhx_by_day": xhx_by_day,
+                "xhx_today": xhx_by_day.get(today, 0.0),
+                "note": "消耗 = WorkBuddy 网关日志 + 小浣熊积分流水（均为反代消耗）；"
+                        "token 为全平台 route-log 参考值，不换算 credit",
                 "ok": True,
             }
         except Exception as e:
@@ -238,6 +267,11 @@ class HubService:
                     "ok": r.ok, "status": r.status,
                     "gained": r.gained, "message": r.message,
                 }
+                # 无签到能力的平台（如 QwenWork：积分由上游自动发放）不是"签到失败"，
+                # 定时全量签到不应每 4 小时写一条 UNSUPPORTED 噪音日志。
+                # 显式 --platform 指定时仍返回说明，避免用户以为命令没执行。
+                if r.status == "UNSUPPORTED" and not platform:
+                    continue
                 results.append(item)
                 self._append_signin_log(item)
         return results
@@ -265,7 +299,7 @@ class HubService:
             "limits": all_limits,
             "note": "WorkBuddy 限流来自统一网关 ratelimit.json，其余平台待网关接入",
         }
-        write_json(LIMITS_FILE, data)
+        write_json(LIMITS_FILE, data, backup=True)
         return data
 
     def status(self) -> dict[str, Any]:
@@ -280,7 +314,7 @@ class HubService:
                 "stubReason": getattr(adapter, "stub_reason", ""),
             })
         data = {"at": datetime.now(TZ_CN).strftime("%Y-%m-%d %H:%M:%S"), "platforms": items}
-        write_json(STATUS_FILE, data)
+        write_json(STATUS_FILE, data, backup=True)
         return data
 
     # --- 网关调用 ---------------------------------------------------------
@@ -371,7 +405,7 @@ class HubService:
             data[key] = value.strip()
         else:
             data.pop(key, None)
-        write_json(ALIASES_FILE, data)
+        write_json(ALIASES_FILE, data, backup=True)
         return data
 
     # --- 内部 -------------------------------------------------------------

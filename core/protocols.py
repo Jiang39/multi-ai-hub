@@ -28,17 +28,20 @@ import probe_chat as pc  # noqa: E402
 
 TZ_CN = timezone(timedelta(hours=8))
 
+
+def _min_max_tokens() -> int:
+    """非 WorkBuddy 平台也套用 minMaxTokens 下限，避免客户端传过小值导致上游截断/断流。"""
+    try:
+        cfg = json.loads((ROOT / "config" / "workbuddy-gateway.json").read_text(encoding="utf-8-sig"))
+        return max(0, int(cfg.get("minMaxTokens") or 0))
+    except (OSError, ValueError, TypeError):
+        return 0
+
 # 各平台在用户账号上验证过的、符合其精确标准的模型（展示名 → 上游调用名）。
 # 用户标准：DS=V4.1-Flash(1017 优先)、GLM=5.3、Kimi=3.1pro(无则 K3)。
 VERIFIED_MODELS: dict[str, dict[str, str]] = {
-    "qoder-intl": {
-        "DeepSeek-Flash": "dfmodel", "GLM-5.3": "gmodel", "Kimi-K3.1-Pro": "kmodel_latest",
-    },
     "qwenwork": {
         "deepseek-flash": "deepseek-flash", "glm-5.3": "glm-5.3", "kimi-k3.1-pro": "kimi-k3.1-pro",
-    },
-    "loomy": {
-        "DeepSeek-V4.1-Flash": "DeepSeek-V4.1-Flash", "GLM-5.3-Flash": "GLM-5.3-Flash",
     },
     "xiaohuanxiong": {
         "sn-deepseek-v4-1-flash-1017": "sn-deepseek-v4-1-flash-1017",
@@ -78,8 +81,7 @@ def probe(platform: str) -> tuple[bool, str]:
     """零网络健康检测：登录态文件是否可读、令牌字段非空。
     只读字段结构/长度，不打印令牌值。上游是否仍接受该令牌由实际 chat 判定。"""
     fn = {
-        "qoder-intl": pm.qoder_session, "qwenwork": pm.qwenwork_session,
-        "loomy": pm.loomy_session, "xiaohuanxiong": pm.xhx_session,
+        "qwenwork": pm.qwenwork_session, "xiaohuanxiong": pm.xhx_session,
         "traework": pm.traework_session,
     }.get(platform)
     if not fn:
@@ -97,8 +99,7 @@ def probe(platform: str) -> tuple[bool, str]:
 def discover(platform: str) -> list[dict[str, Any]]:
     """从本机登录态发现账号（返回脱敏标识，不含令牌）。"""
     fn = {
-        "qoder-intl": pm.qoder_session, "qwenwork": pm.qwenwork_session,
-        "loomy": pm.loomy_session, "xiaohuanxiong": pm.xhx_session,
+        "qwenwork": pm.qwenwork_session, "xiaohuanxiong": pm.xhx_session,
         "traework": pm.traework_session,
     }.get(platform)
     if not fn:
@@ -120,7 +121,7 @@ def attach_tools(body: dict[str, Any], payload: dict[str, Any], platform: str = 
     """把 OpenAI 格式 tools/tool_choice 透传给支持它的上游。
 
     Trae 的 Go 网关要求 tools[].function.parameters 是 JSON 字符串，
-    其它平台接受对象。COSY 系（Qoder/QwenWork）本次无工具调用证据，
+    其它平台接受对象。COSY 系（QwenWork）本次无工具调用证据，
     透传对象不会报错，但不保证工具能被触发。
     """
     tools = payload.get("tools")
@@ -168,7 +169,7 @@ def _extract_tool_calls(raw_tool_calls: Any) -> list[dict[str, Any]]:
 
 
 def _parse_json_chat(raw: str) -> tuple[str, dict[str, Any]]:
-    """标准非流式 OpenAI JSON：choices[0].message.content（或 reasoning_content）。"""
+    """标准非流式 OpenAI JSON：content 与 reasoning_content 分开，不混入正文。"""
     d = _json(raw)
     if not isinstance(d, dict):
         return "", {}
@@ -179,7 +180,18 @@ def _parse_json_chat(raw: str) -> tuple[str, dict[str, Any]]:
     usage = dict(d.get("usage") or {})
     if choices and isinstance(choices[0], dict):
         msg = choices[0].get("message") or {}
-        content = msg.get("content") or msg.get("reasoning_content") or ""
+        content = msg.get("content") or ""
+        finish = str(choices[0].get("finish_reason") or "")
+        if finish:
+            usage["finish_reason"] = finish
+        # 上游因 max_tokens 截断且没有正文/工具调用：视为失败，让网关迁移，
+        # 而不是把半截内容当成功返回给客户端（客户端表现就是"断流"）。
+        if finish == "length" and not content and not msg.get("tool_calls") \
+                and not msg.get("reasoning_content"):
+            raise RuntimeError("上游输出被 max_tokens 截断且无正文")
+        reasoning = msg.get("reasoning_content")
+        if isinstance(reasoning, str) and reasoning:
+            usage["__reasoning__"] = reasoning
         tcs = _extract_tool_calls(msg.get("tool_calls"))
         if tcs:
             usage["__tool_calls__"] = tcs
@@ -187,13 +199,13 @@ def _parse_json_chat(raw: str) -> tuple[str, dict[str, Any]]:
 
 
 def _queue_retry_seconds(raw: str) -> int | None:
-    """从 Qoder 排队响应里提取 retryAfterSeconds（秒）。"""
+    """从 COSY 系（QwenWork）排队响应里提取 retryAfterSeconds（秒）。"""
     m = re.search(r"retryAfterSeconds\\*?\"\s*:\s*\"?(\d+)", raw)
     return int(m.group(1)) if m else None
 
 
 def _is_queue_response(raw: str) -> bool:
-    """Qoder 排队响应：HTTP 200 + body 内 10605/isQueued/RESOURCE_LIMIT。"""
+    """COSY 系排队响应：HTTP 200 + body 内 10605/isQueued/RESOURCE_LIMIT。"""
     if "isQueued" not in raw and "RESOURCE_LIMIT" not in raw and "10605" not in raw:
         return False
     try:
@@ -213,8 +225,9 @@ def _is_queue_response(raw: str) -> bool:
 
 
 def _collect_sse(raw: str, *, trae: bool = False) -> tuple[str, dict[str, Any]]:
-    """把各家 SSE 流转成 (正文, usage)。兼容 Qoder body / Trae response / 标准 delta。"""
+    """把各家 SSE 流转成 (正文, usage)。兼容 QwenWork body / Trae response / 标准 delta。"""
     parts: list[str] = []
+    reasoning_parts: list[str] = []
     usage: dict[str, Any] = {}
     tool_acc: dict[str, dict[str, Any]] = {}
     tool_order: list[str] = []
@@ -270,11 +283,14 @@ def _collect_sse(raw: str, *, trae: bool = False) -> tuple[str, dict[str, Any]]:
         if isinstance(choices, list) and choices:
             delta = (choices[0] or {}).get("delta") or (choices[0] or {}).get("message") or {}
             if isinstance(delta, dict):
-                text = delta.get("content") or delta.get("reasoning_content")
+                text = delta.get("content")
                 if isinstance(text, str) and text and text != "[DONE]":
                     parts.append(text)
+                reasoning = delta.get("reasoning_content")
+                if isinstance(reasoning, str) and reasoning and reasoning != "[DONE]":
+                    reasoning_parts.append(reasoning)
                 acc_tools(delta)
-        # Qoder/QwenWork 包在 body
+        # QwenWork 包在 body
         inner = ev.get("body")
         if isinstance(inner, dict):
             inner = inner.get("content") or inner.get("body") or ""
@@ -282,16 +298,18 @@ def _collect_sse(raw: str, *, trae: bool = False) -> tuple[str, dict[str, Any]]:
             try:
                 nested = json.loads(inner)
                 if isinstance(nested, dict):
-                    # Qoder 额度不足：body 里是 {"code":"112","message":"...pricingUrl..."}
+                    # COSY 系额度不足：body 里是 {"code":"112","message":"...pricingUrl..."}
                     if str(nested.get("code") or "") == "112" or "pricingUrl" in str(nested):
                         raise RuntimeError("账号额度不足（上游 code 112 / pricingUrl）")
                     for ch in nested.get("choices") or []:
                         delta = (ch or {}).get("delta") or (ch or {}).get("message") or {}
                         if isinstance(delta, dict):
-                            # 正文优先 content；空正文时用 reasoning_content（推理模型常见）
-                            piece = delta.get("content") or delta.get("reasoning_content")
+                            piece = delta.get("content")
                             if isinstance(piece, str) and piece and piece != "[DONE]":
                                 parts.append(piece)
+                            nested_reasoning = delta.get("reasoning_content")
+                            if isinstance(nested_reasoning, str) and nested_reasoning and nested_reasoning != "[DONE]":
+                                reasoning_parts.append(nested_reasoning)
                             acc_tools(delta)
             except ValueError:
                 if inner != "[DONE]":
@@ -301,6 +319,9 @@ def _collect_sse(raw: str, *, trae: bool = False) -> tuple[str, dict[str, Any]]:
             resp = ev.get("response")
             if isinstance(resp, str) and resp:
                 parts.append(resp)
+    if reasoning_parts:
+        usage = dict(usage)
+        usage["__reasoning__"] = "".join(reasoning_parts)
     if tool_acc:
         usage = dict(usage)
         usage["__tool_calls__"] = [
@@ -315,14 +336,20 @@ def _openai_response(model: str, text: str, usage: dict[str, Any]) -> dict[str, 
     prompt = usage.get("prompt_tokens") or usage.get("promptTokens") or 0
     completion = usage.get("completion_tokens") or usage.get("completionTokens") or 0
     tool_calls = usage.pop("__tool_calls__", None)
-    # 小浣熊 / Loomy 上游自动做 prompt 缓存（无需客户端 cache_control），
+    # 小浣熊上游自动做 prompt 缓存（无需客户端 cache_control），
     # 缓存命中数藏在 details 里，透传出来供面板/日志统计，不必盲加标记字段。
     details = usage.get("prompt_tokens_details") or usage.get("promptTokensDetails") or {}
     cached = (details.get("cached_tokens") if isinstance(details, dict) else 0) or \
              usage.get("prompt_cache_hit_tokens") or usage.get("cached_tokens") or 0
     message: dict[str, Any] = {"role": "assistant", "content": text}
+    reasoning = usage.pop("__reasoning__", None)
+    if isinstance(reasoning, str) and reasoning:
+        message["reasoning_content"] = reasoning
     if tool_calls:
         message["tool_calls"] = tool_calls
+    # 透传上游 finish_reason（如 length 截断），让客户端知道正文是否完整；
+    # 有工具调用时优先 tool_calls。
+    finish_reason = "tool_calls" if tool_calls else usage.pop("finish_reason", None) or "stop"
     out_usage: dict[str, Any] = {
         "prompt_tokens": prompt, "completion_tokens": completion, "total_tokens": prompt + completion,
     }
@@ -337,15 +364,14 @@ def _openai_response(model: str, text: str, usage: dict[str, Any]) -> dict[str, 
     return {
         "id": f"chatcmpl-{uuid.uuid4().hex[:12]}", "object": "chat.completion",
         "created": int(time.time()), "model": model,
-        "choices": [{"index": 0, "message": message,
-                     "finish_reason": "tool_calls" if tool_calls else "stop"}],
+        "choices": [{"index": 0, "message": message, "finish_reason": finish_reason}],
         "usage": out_usage,
     }
 
 
 def _apply_cosy_prompt(body: dict[str, Any], messages: list[dict[str, Any]], prompt: str,
                        *, business_name: bool = False) -> None:
-    """覆盖 probe_chat._qoder_body/_qwen_body 里写死的 PROMPT="hi"。
+    """覆盖 probe_chat._qwen_body 里写死的 PROMPT="hi"。
 
     这两个 body 构造函数来自早期 probe 脚本，chat_context.text / messages / originalContent
     全是固定探针文本。chat() 必须把它们换成真实 messages，否则上游永远收到 "hi"。
@@ -380,27 +406,9 @@ def chat(platform: str, model: str, payload: dict[str, Any]) -> dict[str, Any]:
             elif isinstance(c, list):
                 prompt = " ".join(str(x.get("text", "")) for x in c if isinstance(x, dict))
             break
-    limit = payload.get("max_tokens") or 4096
+    limit = max(payload.get("max_tokens") or 4096, _min_max_tokens())
     try:
-        if platform == "qoder-intl":
-            sess = pm.qoder_session()
-            key = VERIFIED_MODELS[platform].get(model, model)
-            url = "https://api3.qoder.sh/algo/api/v2/service/pro/sse/agent_chat_generation?FetchKeys=llm_model_result&AgentId=agent_common&Encode=1"
-            body = pc._qoder_body(key)
-            body["parameters"] = {"max_tokens": limit}
-            _apply_cosy_prompt(body, messages, prompt, business_name=True)
-            attach_tools(body, payload, "qoder-intl")
-            raw = json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode()
-            encoded = pc._encode_qoder(raw)
-            headers = pm._cosy_auth(sess, url, encoded.decode("ascii"))
-            headers["Accept"] = "text/event-stream"
-            st, text = pc._post_raw(url, headers, encoded)
-            if _is_queue_response(text):
-                retry = _queue_retry_seconds(text)
-                hint = f' "retryAfter":{retry}' if retry else ""
-                raise RuntimeError(f"qoder 上游排队（10605/isQueued），可迁移到其他平台{hint}")
-            content, usage = _collect_sse(text)
-        elif platform == "qwenwork":
+        if platform == "qwenwork":
             sess = pm.qwenwork_session()
             key = VERIFIED_MODELS[platform].get(model, model)
             url = "https://gateway.qwenwork.cn/algo/api/v2/service/pro/sse/agent_chat_generation?FetchKeys=llm_model_result&AgentId=agent_common"
@@ -422,26 +430,6 @@ def chat(platform: str, model: str, payload: dict[str, Any]) -> dict[str, Any]:
             })
             st, text = pc._post_raw(url, headers, raw.encode())
             content, usage = _collect_sse(text)
-        elif platform == "loomy":
-            sess = pm.loomy_session()
-            t, tr = sess["token"], uuid.uuid4().hex
-            # 服务端可能强制要求与本机客户端一致的版本头；动态取本机版本，失败回退适配值。
-            try:
-                from .versions import installed as _installed
-                loomy_ver = _installed("loomy").get("version") or "0.9.39"
-            except Exception:
-                loomy_ver = "0.9.39"
-            headers = {
-                "Accept": "text/event-stream", "Content-Type": "application/json",
-                "Authorization": f"Bearer {t}", "token": t,
-                "traceparent": f"00-{tr}-{tr[:16]}-01", "loomy-version": loomy_ver,
-                "X-Loomy-Request-Purpose": "chat.message",
-            }
-            body = {"model": model, "messages": messages, "max_tokens": limit, "stream": False}
-            attach_tools(body, payload, "loomy")
-            raw = json.dumps(body, ensure_ascii=False).encode()
-            st, text = pc._post_raw("https://loomyad.xunfei.cn/api/v1/chat/completions", headers, raw)
-            content, usage = _parse_json_chat(text)
         elif platform == "xiaohuanxiong":
             sess = pm.xhx_session()
             headers = {
@@ -509,7 +497,7 @@ def stream_chat_traework(model: str, payload: dict[str, Any]) -> Any:
     if sess.get("device_id"):
         headers["x-device-id"] = sess["device_id"]
     body = pc._trae_body(key)
-    body["max_tokens"] = payload.get("max_tokens") or 4096
+    body["max_tokens"] = max(payload.get("max_tokens") or 4096, _min_max_tokens())
     # Trae 要求 content 为 [{type:text,text:...}] 结构，普通字符串会 400。
     msgs = payload.get("messages") or []
     body["messages"] = [{"role": "user", "content": [{"type": "text", "text":
@@ -556,7 +544,7 @@ def stream_chat_xiaohuanxiong(model: str, payload: dict[str, Any]) -> Any:
     }
     key = VERIFIED_MODELS["xiaohuanxiong"].get(model, model)
     body = {"model": key, "messages": payload.get("messages") or [],
-            "max_tokens": payload.get("max_tokens") or 4096, "stream": True}
+            "max_tokens": max(payload.get("max_tokens") or 4096, _min_max_tokens()), "stream": True}
     raw = json.dumps(body, ensure_ascii=False).encode()
     req = Request("https://xiaohuanxiong.com/api/web/llm/v2/chat/completions", data=raw,
                   headers=headers, method="POST")
@@ -577,6 +565,47 @@ def stream_chat_xiaohuanxiong(model: str, payload: dict[str, Any]) -> Any:
 
 
 
+_XHX_USAGE_CACHE: dict[str, Any] = {"at": 0.0, "data": {}}
+_XHX_USAGE_TTL = 60.0
+
+
+def xiaohuanxiong_usage() -> dict[str, Any]:
+    """小浣熊按日积分消耗：从 points/v1/bills 流水汇总负 points。
+
+    用户只使用反代、不使用小浣熊客户端，因此 bills 流水即网关反代消耗，
+    可与 WorkBuddy 网关日志按日合并（见 service.usage()）。
+    面板每 10 秒拉一次 usage，这里加 60 秒 TTL 缓存，避免每次都打上游。
+    """
+    now = time.time()
+    if now - _XHX_USAGE_CACHE["at"] < _XHX_USAGE_TTL and _XHX_USAGE_CACHE["data"]:
+        return dict(_XHX_USAGE_CACHE["data"])
+    try:
+        s = pm.xhx_session()
+        h = {"Accept": "application/json", "Origin": "https://xiaohuanxiong.com",
+             "Referer": "https://xiaohuanxiong.com/", "User-Agent": "office-raccoon/1.0.0",
+             "X-Client-Platform": "desktop-windows", "X-Client-Version": "v1.0.0",
+             "X-Raccoon-Language": "zh", "Authorization": f"Bearer {s['token']}"}
+        st, txt = _request("https://xiaohuanxiong.com/api/web/points/v1/bills?paging.limit=200&paging.offset=0", h)
+        if st != 200:
+            return dict(_XHX_USAGE_CACHE["data"]) or {"ok": False, "by_day": {}, "error": f"HTTP {st}"}
+        d = _json(txt)
+        data = d.get("data") if isinstance(d.get("data"), dict) else {}
+        rows = data.get("items") or []
+        by_day: dict[str, float] = {}
+        for r in rows:
+            if not isinstance(r, dict):
+                continue
+            pts = float(r.get("points") or 0)
+            day = str(r.get("created_at") or "")[:10]
+            if pts < 0 and len(day) == 10:
+                by_day[day] = by_day.get(day, 0.0) + abs(pts)
+        result = {"ok": True, "by_day": {k: round(v, 2) for k, v in sorted(by_day.items())}}
+        _XHX_USAGE_CACHE.update({"at": now, "data": result})
+        return result
+    except Exception as e:
+        return dict(_XHX_USAGE_CACHE["data"]) or {"ok": False, "by_day": {}, "error": str(e)[:150]}
+
+
 def credits(platform: str) -> dict[str, Any]:
     """读余额。返回 {ok, remain, total, detail}；无明确余额接口的平台如实说明。"""
     try:
@@ -590,18 +619,6 @@ def credits(platform: str) -> dict[str, Any]:
             d = _json(txt).get("data") or {}
             return {"ok": st == 200, "remain": d.get("available_points"), "total": None,
                     "detail": f"可用 {d.get('available_points')} / 日 {d.get('daily_points')} / 月 {d.get('monthly_points')}"}
-        if platform == "loomy":
-            s = pm.loomy_session()
-            t, tr = s["token"], uuid.uuid4().hex
-            h = {"Accept": "application/json", "Authorization": f"Bearer {t}", "token": t,
-                 "traceparent": f"00-{tr}-{tr[:16]}-01", "loomy-version": "0.9.38"}
-            st, txt = _request("https://loomyad.xunfei.cn/api/v1/points/records?record_type=all&page_no=1&page_size=1", h)
-            d = _json(txt)
-            data = d.get("data") if isinstance(d.get("data"), dict) else d
-            return {"ok": st == 200, "remain": data.get("balance"), "total": None,
-                    "detail": f"余额 {data.get('balance')} / 可用 {data.get('available')}"}
-        if platform == "qoder-intl":
-            return _credits_qoder()
         if platform == "qwenwork":
             return _credits_qwenwork()
         if platform == "traework":
@@ -612,7 +629,7 @@ def credits(platform: str) -> dict[str, Any]:
 
 
 def _quota_balance(sess_token: str, url: str, *, camel: bool) -> tuple[int, Any, str]:
-    """Qoder/QwenWork 共用的配额接口：普通 Bearer，签名头反而 401。"""
+    """QwenWork 配额接口：普通 Bearer，签名头反而 401。"""
     h = {"Accept": "application/json", "Authorization": f"Bearer {sess_token}",
          "User-Agent": "quota-probe"}
     st, txt = _request(url, h)
@@ -636,14 +653,6 @@ def _quota_balance(sess_token: str, url: str, *, camel: bool) -> tuple[int, Any,
         detail = "账号为百分比配额制（无数值余额），isQuotaExceeded=" + str(
             d.get("isQuotaExceeded", d.get("is_quota_exceeded", "unknown")))
     return st, {"remain": remain, "total": total, "used": used, "detail": detail}, txt
-
-
-def _credits_qoder() -> dict[str, Any]:
-    s = pm.qoder_session()
-    st, d, txt = _quota_balance(s["token"], "https://openapi.qoder.sh/api/v2/quota/usage", camel=True)
-    return {"ok": st == 200, "remain": d["remain"], "total": d["total"],
-            "used": d["used"], "detail": d["detail"],
-            "error": "" if st == 200 else txt[:150]}
 
 
 def _credits_qwenwork() -> dict[str, Any]:
@@ -674,52 +683,16 @@ def _credits_trae() -> dict[str, Any]:
 def checkin(platform: str) -> dict[str, Any]:
     """签到/领积分。幂等：已领取返回 ALREADY、gained=0。"""
     try:
-        if platform == "qoder-intl":
-            return _checkin_qoder()
         if platform == "xiaohuanxiong":
             return _checkin_xhx()
         if platform == "traework":
             return _checkin_trae()
-        if platform in ("qwenwork", "loomy"):
+        if platform == "qwenwork":
             return {"ok": False, "status": "UNSUPPORTED", "gained": 0,
                     "message": f"{platform} 每日积分由上游自动发放，签到接口待实测"}
     except Exception as e:
         return {"ok": False, "status": "ERROR", "gained": 0, "message": str(e)[:200]}
     return {"ok": False, "status": "UNSUPPORTED", "gained": 0, "message": "未知平台"}
-
-
-def _checkin_qoder() -> dict[str, Any]:
-    """Qoder 活动：GET campaigns → POST claim（活动列表按 UTC+8 刷新）。"""
-    s = pm.qoder_session()
-    h = {"Accept": "application/json", "Authorization": f"Bearer {s['token']}",
-         "Cosy-ClientType": "10", "User-Agent": "Qoder/claim"}
-    base = "https://openapi.qoder.sh"
-    st, txt = _request(base + "/sash/api/v1/me/campaigns?forceRefresh=true", h)
-    payload = _json(txt)
-    rows = payload.get("campaigns") or (payload.get("data") if isinstance(payload.get("data"), list) else [])
-    claimed = 0.0
-    for row in rows:
-        if not isinstance(row, dict):
-            continue
-        if str(row.get("claimStatus") or "").upper() == "CLAIMED":
-            continue
-        cid = row.get("campaignId") or row.get("id")
-        if not cid:
-            continue
-        benefit = row.get("benefit") if isinstance(row.get("benefit"), dict) else {}
-        amount = benefit.get("amount") or 0
-        st2, txt2 = _request(base + f"/sash/api/v1/me/campaigns/{cid}/claim", h,
-                             data=b"{}", method="POST")
-        if st2 == 200:
-            claimed += float(amount or 0)
-    return {"ok": True, "status": "CLAIMED" if claimed else "ALREADY", "gained": claimed,
-            "message": f"领取 {claimed} credits" if claimed else "今日已领或无活动"}
-
-
-def _hours_from_now(hours: int) -> str:
-    """UTC 时间字符串，用于按 created_at>= 过滤今日账单。"""
-    from datetime import datetime, timedelta, timezone
-    return (datetime.now(timezone.utc) - timedelta(hours=hours)).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
 
 
 def _checkin_xhx() -> dict[str, Any]:

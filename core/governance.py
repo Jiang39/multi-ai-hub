@@ -31,6 +31,14 @@ DISABLE_MS = 5 * 60_000
 MAX_COOL_MS = 24 * 3600_000
 
 
+def _safe_int(value: Any, default: int = 0) -> int:
+    """损坏的状态值按默认处理，避免健康/metrics 端点整体 500。"""
+    try:
+        return int(value or 0)
+    except (TypeError, ValueError):
+        return default
+
+
 def now_ms() -> int:
     return int(time.time() * 1000)
 
@@ -61,12 +69,12 @@ class Governance:
         """调用方必须已持有 self.lock。以磁盘为准重载。"""
         raw = read_json(self.path, {})
         self.data = raw if isinstance(raw, dict) else {}
-        for bucket in ("accounts", "models", "health"):
+        for bucket in ("accounts", "models", "health", "platforms"):
             if not isinstance(self.data.get(bucket), dict):
                 self.data[bucket] = {}
 
     def _write(self) -> None:
-        write_json(self.path, self.data)
+        write_json(self.path, self.data, backup=True)
 
     def _prune(self) -> None:
         now = now_ms()
@@ -135,6 +143,56 @@ class Governance:
             if model:
                 self.data["models"].pop(self.model_key(platform, uid, model), None)
             self._write()
+
+    # --- 平台级熔断 -------------------------------------------------------
+    @staticmethod
+    def _plat_key(platform: str) -> str:
+        return f"platform:{platform}"
+
+    def platform_disabled_until(self, platform: str) -> int:
+        """平台级熔断截止时间（毫秒）；连续失败达阈值后临时移除渠道。"""
+        with self.lock:
+            self._load()
+            st = self.data["platforms"].get(self._plat_key(platform))
+            if not isinstance(st, dict):
+                return 0
+            try:
+                return int(st.get("disabledUntil", 0) or 0)
+            except (TypeError, ValueError):
+                return 0
+
+    def is_platform_down(self, platform: str) -> bool:
+        return self.platform_disabled_until(platform) > now_ms()
+
+    def note_platform_failure(self, platform: str, error: str, *, threshold: int = 3,
+                              disable_ms: int = DISABLE_MS) -> None:
+        with self.lock:
+            self._load()
+            key = self._plat_key(platform)
+            st = dict(self.data["platforms"].get(key) or {})
+            st["fails"] = _safe_int(st.get("fails")) + 1
+            st["lastError"] = str(error)[:200]
+            st["lastAt"] = now_ms()
+            if st["fails"] >= max(1, threshold):
+                until = now_ms() + max(1000, disable_ms)
+                st["disabledUntil"] = max(_safe_int(st.get("disabledUntil")), until)
+                st["fails"] = 0
+            self.data["platforms"][key] = st
+            self._write()
+
+    def note_platform_success(self, platform: str) -> None:
+        with self.lock:
+            self._load()
+            key = self._plat_key(platform)
+            st = self.data["platforms"].get(key)
+            if not isinstance(st, dict):
+                return
+            changed = bool(st.get("fails") or st.get("disabledUntil"))
+            st["fails"] = 0
+            st.pop("disabledUntil", None)
+            st["lastOkAt"] = now_ms()
+            if changed:
+                self._write()
 
     # --- 健康 -------------------------------------------------------------
     def health_state(self, platform: str, uid: str) -> dict[str, Any]:
@@ -209,7 +267,7 @@ class Governance:
                 parts.append(f"{name}冷却剩余约 {sec}s")
         st = self.health_state(platform, uid)
         if self.is_disabled(platform, uid):
-            sec = (int(st.get("disabledUntil", 0)) - now_ms()) // 1000
+            sec = (_safe_int(st.get("disabledUntil")) - now_ms()) // 1000
             parts.append(f"账号连续失败已临时停用，剩余约 {sec}s")
         return "；".join(parts)
 
@@ -221,9 +279,15 @@ class Governance:
             return {
                 "accounts": dict(self.data["accounts"]),
                 "models": dict(self.data["models"]),
+                "platforms": {
+                    k.removeprefix("platform:"): {"fails": v.get("fails", 0),
+                        "disabled": bool(_safe_int(v.get("disabledUntil")) > now_ms()),
+                        "lastError": v.get("lastError", "")}
+                    for k, v in self.data["platforms"].items() if isinstance(v, dict)
+                },
                 "health": {
                     k: {"fails": v.get("fails", 0), "disabled": bool(
-                        int(v.get("disabledUntil", 0) or 0) > now_ms()),
+                        _safe_int(v.get("disabledUntil")) > now_ms()),
                         "lastError": v.get("lastError", "")}
                     for k, v in self.data["health"].items() if isinstance(v, dict)
                 },
