@@ -41,14 +41,18 @@ _loaded = False
 
 
 def _load() -> None:
+    """每次都读盘：refresh-accounts.py 是独立进程，它写的吊销状态必须能被面板看到。
+
+    只在内存里缓存会让外部写入的主号吊销状态一直不显示。文件很小（9 个号），
+    读盘成本可忽略；TTL 探测缓存仍在 probe_account 里生效，不会放大上游请求。
+    """
     global _loaded, _cache
     with _lock:
-        if _loaded:
-            return
-        _loaded = True
         data = read_json(STATE_FILE, {})
-        if isinstance(data, dict):
+        if isinstance(data, dict) and data:
+            # 以磁盘为准：外部进程（保活脚本）写的吊销状态优先
             _cache = data
+        _loaded = True
 
 
 def _persist() -> None:
@@ -71,13 +75,18 @@ def probe_account(uid: str, token: str) -> dict[str, Any]:
     """探测单个账号。返回 {state, checked_at, detail}。
 
     state: ok | revoked | unknown。unknown 不覆盖上一次的明确结论。
+
+    注意：这里刻意不探测 refreshToken。refresh 接口会轮换 RT，探测本身
+    不能改变令牌状态——RT 的真实状态由 refresh-accounts.py 的保活结果
+    暴露（失败即需重登），不在这里重复调用。
     """
-    _load()
+    _load()  # 每次都读盘，外部保活脚本的吊销状态才能及时生效
     now = time.time()
     with _lock:
         cached = _cache.get(uid) or {}
         if (cached.get("state") != "unknown"
                 and now - float(cached.get("checked_at") or 0) < TTL_SECONDS):
+            # 保活脚本写的 revoked 带新时间戳，不能被 AT 探测的 TTL 缓存盖掉
             return cached
 
     state, detail = "unknown", ""
@@ -112,8 +121,14 @@ def probe_account(uid: str, token: str) -> dict[str, Any]:
 
     with _lock:
         old = _cache.get(uid) or {}
-        # unknown 不能把上次的 ok/revoked 冲掉（避免网络抖动误报）
+        # unknown 不能把上次的明确结论冲掉（避免网络抖动误报）
         if state == "unknown" and old.get("state") in ("ok", "revoked"):
+            return old
+        # refresh 保活一旦确认 12153/session revoked，就是权威的「需重登」：
+        # 此时 AT 靠 JWT 验签可能还能用，AT 探测返回 ok 也不能把吊销状态洗掉。
+        # 只有重新登录后显式刷新（force_refresh）才能解除。
+        if (old.get("state") == "revoked" and state == "ok"
+                and "refreshToken" in str(old.get("detail") or "")):
             return old
         _cache[uid] = {"state": state, "checked_at": now, "detail": detail[:120]}
         _persist()

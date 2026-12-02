@@ -43,6 +43,33 @@ class CacheTests(unittest.TestCase):
                 out = hp.probe_account("u1", "token")
             self.assertEqual(out["state"], "revoked")
 
+    def test_external_write_is_visible(self):
+        """保活脚本是独立进程，它写的吊销状态必须能被面板进程看到。"""
+        with tempfile_patch():
+            hp._cache.clear(); hp._loaded = False
+            hp._load()
+            hp._cache["u4"] = {"state": "ok", "checked_at": 1, "detail": ""}
+            hp._persist()
+            # 模拟外部进程改了文件
+            d = dict(hp._cache)
+            d["u4"] = {"state": "revoked", "checked_at": 2, "detail": "refresh revoked"}
+            hp.STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+            hp.STATE_FILE.write_text(__import__("json").dumps(d), encoding="utf-8")
+            hp._load()
+            self.assertEqual(hp._cache["u4"]["state"], "revoked")
+
+    def test_at_ok_does_not_clear_refresh_revoked(self):
+        """refresh 确认吊销后，AT 探测返回 ok 也不能洗掉「需重登」。"""
+        import time
+        with tempfile_patch():
+            hp._cache.clear(); hp._loaded = True
+            hp._cache["u3"] = {"state": "revoked", "checked_at": time.time(),
+                               "detail": "refreshToken 已被吊销，需重新登录"}
+            with mock.patch.object(hp, "classify", return_value="ok"), \
+                 mock.patch.object(hp.urllib.request, "urlopen", return_value=mock.MagicMock()):
+                out = hp.probe_account("u3", "token")
+            self.assertEqual(out["state"], "revoked")
+
     def test_ttl_hits_cache(self):
         import time
         with tempfile_patch():
