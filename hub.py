@@ -937,7 +937,7 @@ async function loginPoll() {
       st.textContent = '登录成功，正在加入账号池…';
       clearInterval(loginTimer); loginTimer = null;
       const ins = await (await fetch('/api/login/install',{method:'POST',headers:{'content-type':'application/json'},
-        body:JSON.stringify({uid:d.uid, accessToken:d.accessToken, refreshToken:d.refreshToken,
+        body:JSON.stringify({uid:d.uid, uin:d.uin, accessToken:d.accessToken, refreshToken:d.refreshToken,
           expiresIn:d.expiresIn, refreshExpiresIn:d.refreshExpiresIn, nickname:d.nickname})})).json();
       if (ins.error) { st.textContent = '加入账号池失败：' + ins.error; return; }
       st.textContent = '已加入账号池：' + (ins.name || ins.short) + '（' + ins.short + '）';
@@ -1377,7 +1377,9 @@ class GatewayHandler(LocalOnlyMixin, BaseHTTPRequestHandler):
         # WorkBuddy 原生路径也记一条路由日志（与其它平台口径一致）。
         # 流式时 usage 要等生成器消费完才有值，所以推迟到流结束后再记，
         # 否则 in/out 恒为空，面板 token 统计对 WB 完全失效。
-        def _wb_route_log(ok_flag: bool = status < 400) -> None:
+        def _wb_route_log(ok_flag: bool | None = None) -> None:
+            if ok_flag is None:
+                ok_flag = status < 400  # 运行时读取，不在定义时绑定
             try:
                 route_log(endpoint="anthropic", session_hash=shash,
                           platform=picked[0] if picked else "workbuddy",

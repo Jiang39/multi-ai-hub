@@ -78,12 +78,21 @@ def install(result: dict[str, Any], label: str = "") -> dict[str, Any]:
     raw_name = label or result.get("nickname") or f"wb-{short}"
     name = re.sub(r"[^0-9A-Za-z一-鿿._-]", "", str(raw_name))[:32] or f"wb-{short}"
     cred_name = f"acct-{uuid.uuid4().hex}.info"
+    # 新账号按 uid 找；找不到就是新号。名字必须与已有账号唯一——
+    # signin._registry_from 遇到重复 name 会抛错，整个签到注册表都读不出来。
     entry = None
     for a in accounts:
         if str(a.get("uid")) == uid:
             entry = a
             break
     if entry is None:
+        used_names = {str(a.get("name") or "") for a in accounts}
+        base = name
+        suffix = 2
+        while name in used_names:
+            tail = f"-{suffix}"
+            name = base[:32 - len(tail)] + tail
+            suffix += 1
         entry = {"name": name, "uid": uid, "endpoint": "https://copilot.tencent.com"}
         accounts.append(entry)
     else:
@@ -128,17 +137,17 @@ def install(result: dict[str, Any], label: str = "") -> dict[str, Any]:
 
     # 立即签到一次：新号不用等到定时任务。后台线程执行，不阻塞面板响应；
     # 签到脚本幂等，已签会返回 ALREADY，重复调用不会重复领积分。
-    threading.Thread(target=_checkin_async, args=(name,), daemon=True,
+    threading.Thread(target=_checkin_async, args=(uid,), daemon=True,
                      name=f"checkin-{short}").start()
     return {"uid": uid, "short": short, "name": name, "pool": pool_file.name,
             "checkin": "started"}
 
 
-def _checkin_async(name: str) -> None:
-    """后台单账号签到；结果由 signin.py 自己写日志和快照。"""
+def _checkin_async(uid: str) -> None:
+    """后台单账号签到；按 uid 定位账号，不受重名/改名影响。"""
     try:
         script = SIGNIN_DIR / "signin.py"
-        subprocess.run([sys.executable, str(script), "silent", "--account", name],
+        subprocess.run([sys.executable, str(script), "silent", "--uid", uid],
                        cwd=str(ROOT), timeout=300, stdout=subprocess.DEVNULL,
                        stderr=subprocess.DEVNULL, check=False)
     except Exception:

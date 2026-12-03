@@ -12,6 +12,7 @@
 """
 from __future__ import annotations
 
+import json
 import re
 import threading
 import time
@@ -61,13 +62,32 @@ def _persist() -> None:
 
 
 def classify(status: int, body: str) -> str:
-    """返回 ok / revoked / unknown。只有明确信号才判 revoked。"""
-    if status == 200 and not _REVOKED_RE.search(body):
-        return "ok"
-    if _REVOKED_RE.search(body):
-        return "revoked"
+    """返回 ok / revoked / unknown。只有明确信号才判 revoked。
+
+    只解析 JSON 信封的 code/msg 字段（上游吊销信号就在那里），不对响应体做
+    全文正则匹配——余额接口会返回 TotalCredits=12153 这类正常数字，全文匹配
+    会把健康账号误判成需重登。
+    """
+    code, msg = "", ""
+    try:
+        payload = json.loads(body)
+        if isinstance(payload, dict):
+            code = str(payload.get("code") or "")
+            msg = str(payload.get("msg") or "")
+    except (ValueError, TypeError):
+        # 非 JSON 文本（如 "Offline user session not found"）没有信封结构，
+        # 只能把它当作 msg 判断；但余额接口的正常数字不会走这里（那是 JSON）。
+        msg = body[:240]
+    signal = f"{code} {msg}"
     if status == 401:
+        # 401 本身即会话无效；HTML 错误页没有 code/msg 也算吊销
         return "revoked"
+    if status >= 300 or (code and code != "0"):
+        # 非 200 或非成功码：只有明确吊销信号才归类 revoked
+        return "revoked" if _REVOKED_RE.search(signal) else "unknown"
+    if status == 200 and code in ("0", ""):
+        # code=0 正常，但 msg 里明确写了吊销文本也算（上游有时这样返回）
+        return "revoked" if _REVOKED_RE.search(msg) else "ok"
     return "unknown"
 
 
@@ -147,8 +167,22 @@ def snapshot() -> dict[str, dict[str, Any]]:
 
 
 def force_refresh(uids: dict[str, str]) -> dict[str, dict[str, Any]]:
-    """显式刷新（签到/重登后调用），忽略 TTL。"""
+    """显式刷新（签到/重登后调用），忽略 TTL 并清除旧吊销状态。
+
+    _load() 每次读盘会把文件里的旧 revoked 重新载入，所以只 pop 内存不够，
+    必须把磁盘状态也删掉；否则重登后 AT 探测返回 ok 又会被「不洗掉吊销」
+    守卫拦回，面板一直显示需重登。
+    """
     with _lock:
         for uid in uids:
             _cache.pop(uid, None)
+        # 同步清磁盘，避免下一次 _load() 重新载入旧状态
+        try:
+            data = read_json(STATE_FILE, {})
+            if isinstance(data, dict):
+                for uid in uids:
+                    data.pop(uid, None)
+                write_json(STATE_FILE, data, backup=True)
+        except (OSError, ValueError):
+            pass
     return {uid: probe_account(uid, token) for uid, token in uids.items()}

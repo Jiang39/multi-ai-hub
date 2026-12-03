@@ -992,6 +992,15 @@ def find_account(name):
     raise AccountsError("ERROR", "未绑定账号「%s」；用 signin.py accounts 查看已绑定账号" % name)
 
 
+def find_account_by_uid(uid):
+    """按 uid 精确查找账号条目，避免按名字定位时重名/改名踩错账号。"""
+    registry = load_registry()
+    for entry in registry["accounts"]:
+        if str(entry.get("uid") or "") == str(uid):
+            return entry
+    raise AccountsError("ERROR", "未绑定 uid「%s」对应的账号" % str(uid)[:8])
+
+
 def _uid_hint(uid):
     """对外展示只给 uid 前缀：够区分账号，又不把完整身份标识写进日志。"""
     return (uid[:8] + "…") if uid else ""
@@ -2499,6 +2508,20 @@ def _parse_argv(argv):
             account = args[index]
         elif arg.startswith("--account="):
             account = arg.split("=", 1)[1]
+        elif arg in ("--uid",):
+            index += 1
+            if index >= len(args):
+                raise ValueError("--uid 需要一个账号 uid")
+            uid = args[index]
+            if not uid.strip():
+                raise ValueError("--uid 需要一个非空 uid")
+            # 复用 --account 通道，但用 uid 精确解析出真实 name
+            account = find_account_by_uid(uid)["name"]
+        elif arg.startswith("--uid="):
+            uid = arg.split("=", 1)[1]
+            if not uid.strip():
+                raise ValueError("--uid 需要一个非空 uid")
+            account = find_account_by_uid(uid)["name"]
         elif arg in ("--from", "-f"):
             index += 1
             if index >= len(args):

@@ -16,6 +16,13 @@ class ClassifyTests(unittest.TestCase):
     def test_200_is_ok(self):
         self.assertEqual(hp.classify(200, '{"code":0,"data":{}}'), "ok")
 
+    def test_balance_digits_are_not_revoked(self):
+        """余额里的 12153 不能误判为吊销（review finding）。"""
+        self.assertEqual(
+            hp.classify(200, '{"code":0,"data":{"TotalCredits":12153}}'), "ok")
+        self.assertEqual(
+            hp.classify(200, '{"code":0,"data":{"requestId":"12153abc"}}'), "ok")
+
     def test_revoked_signals(self):
         for status, body in (
             (401, "<html>401 Authorization Required</html>"),
@@ -69,6 +76,22 @@ class CacheTests(unittest.TestCase):
                  mock.patch.object(hp.urllib.request, "urlopen", return_value=mock.MagicMock()):
                 out = hp.probe_account("u3", "token")
             self.assertEqual(out["state"], "revoked")
+
+    def test_force_refresh_clears_disk_state(self):
+        """force_refresh 必须清掉磁盘里的旧吊销状态（review finding）。"""
+        import json, time
+        with tempfile_patch():
+            hp._cache.clear(); hp._loaded = False
+            hp.STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+            hp.STATE_FILE.write_text(json.dumps({
+                "u5": {"state": "revoked", "checked_at": time.time(),
+                       "detail": "refreshToken revoked"}}), encoding="utf-8")
+            with mock.patch.object(hp, "classify", return_value="ok"), \
+                 mock.patch.object(hp.urllib.request, "urlopen", return_value=mock.MagicMock()):
+                out = hp.force_refresh({"u5": "token"})
+            self.assertEqual(out["u5"]["state"], "ok")
+            disk = json.loads(hp.STATE_FILE.read_text(encoding="utf-8"))
+            self.assertEqual(disk["u5"]["state"], "ok")
 
     def test_ttl_hits_cache(self):
         import time

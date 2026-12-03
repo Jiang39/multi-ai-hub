@@ -66,6 +66,8 @@ class DevicePoolNameTests(unittest.TestCase):
                 dp.POOL_DIR = root / "pool"
                 dp.HEALTH_FILE = root / "health.json"
                 dp.ROOT = root  # install 会改 config，隔离到临时目录
+                # 禁止 install 触发后台签到线程（会持有临时目录导致 Windows 清理失败）
+                dp._checkin_async = lambda uid: None
                 (root / "config").mkdir()
                 (root / "config" / "workbuddy-gateway.json").write_text(
                     json.dumps({"accounts": {"extraFiles": []}}), encoding="utf-8")
@@ -84,6 +86,40 @@ class DevicePoolNameTests(unittest.TestCase):
                               cfg["accounts"]["extraFiles"])
                 # 登录完成后应立即触发单账号签到
                 self.assertEqual(out.get("checkin"), "started")
+            finally:
+                dp.REGISTRY, dp.POOL_DIR, dp.SIGNIN_DIR, dp.HEALTH_FILE, dp.ROOT = saved
+
+
+class DevicePoolUniqueNameTests(unittest.TestCase):
+    """两个不同 uid 用相同昵称时不能写坏签到注册表。"""
+
+    def test_duplicate_nickname_gets_suffix(self):
+        from core import device_pool as dp
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "accounts").mkdir()
+            (root / "pool").mkdir()
+            (root / "config").mkdir()
+            (root / "config" / "workbuddy-gateway.json").write_text(
+                json.dumps({"accounts": {"extraFiles": []}}), encoding="utf-8")
+            saved = (dp.REGISTRY, dp.POOL_DIR, dp.SIGNIN_DIR, dp.HEALTH_FILE, dp.ROOT)
+            try:
+                dp.REGISTRY = root / "accounts" / "accounts.json"
+                dp.SIGNIN_DIR = root
+                dp.POOL_DIR = root / "pool"
+                dp.HEALTH_FILE = root / "health.json"
+                dp.ROOT = root
+                dp._checkin_async = lambda uid: None  # 禁止后台线程持有临时目录
+                dp.install({"uid": "uid-one", "nickname": "AAA",
+                            "accessToken": "t", "refreshToken": "r"})
+                out2 = dp.install({"uid": "uid-two", "nickname": "AAA",
+                                   "accessToken": "t", "refreshToken": "r"})
+                reg = json.loads(dp.REGISTRY.read_text(encoding="utf-8"))
+                names = [a["name"] for a in reg["accounts"]]
+                self.assertEqual(len(names), 2)
+                self.assertEqual(len(set(names)), 2)
+                self.assertEqual(out2["name"], "AAA-2")
             finally:
                 dp.REGISTRY, dp.POOL_DIR, dp.SIGNIN_DIR, dp.HEALTH_FILE, dp.ROOT = saved
 
