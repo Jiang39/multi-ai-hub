@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import json
+import re
 import time
 import uuid
 from pathlib import Path
@@ -68,7 +69,11 @@ def install(result: dict[str, Any], label: str = "") -> dict[str, Any]:
 
     # 签到快照：新增或更新同名条目（不动其它账号）
     accounts = reg.setdefault("accounts", [])
-    name = label or result.get("nickname") or f"wb-{short}"
+    # 签到快照的名字受 signin.ACCOUNT_NAME_RE 约束（仅中英文/数字/._-），
+    # 微信昵称常带 * 等符号（如 180****0059），直接写入会让整个注册表损坏，
+    # 签到脚本读不到任何账号。清掉非法字符，空了就用 uid 前缀兜底。
+    raw_name = label or result.get("nickname") or f"wb-{short}"
+    name = re.sub(r"[^0-9A-Za-z一-鿿._-]", "", str(raw_name))[:32] or f"wb-{short}"
     cred_name = f"acct-{uuid.uuid4().hex}.info"
     entry = None
     for a in accounts:

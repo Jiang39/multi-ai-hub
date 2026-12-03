@@ -1,6 +1,7 @@
 """设备授权登录回归测试：mock 上游，不联网、不写真实凭据。"""
 from __future__ import annotations
 
+import json
 import sys
 import unittest
 from pathlib import Path
@@ -46,6 +47,35 @@ class DeviceLoginTests(unittest.TestCase):
     def test_expired_session_rejected(self):
         out = dl.poll("does-not-exist")
         self.assertEqual(out["status"], "error")
+
+
+class DevicePoolNameTests(unittest.TestCase):
+    """设备授权昵称含非法字符时不能写坏签到注册表。"""
+
+    def test_illegal_nickname_chars_sanitized(self):
+        from core import device_pool as dp
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "accounts").mkdir()
+            (root / "pool").mkdir()
+            saved = (dp.REGISTRY, dp.POOL_DIR, dp.SIGNIN_DIR, dp.HEALTH_FILE)
+            try:
+                dp.REGISTRY = root / "accounts" / "accounts.json"
+                dp.SIGNIN_DIR = root
+                dp.POOL_DIR = root / "pool"
+                dp.HEALTH_FILE = root / "health.json"
+                out = dp.install({
+                    "uid": "new-uid-1234", "nickname": "180****0059",
+                    "accessToken": "t", "refreshToken": "r",
+                })
+                reg = json.loads(dp.REGISTRY.read_text(encoding="utf-8"))
+                name = reg["accounts"][0]["name"]
+                self.assertNotIn("*", name)
+                self.assertEqual(name, "1800059")
+                self.assertEqual(out["name"], "1800059")
+            finally:
+                dp.REGISTRY, dp.POOL_DIR, dp.SIGNIN_DIR, dp.HEALTH_FILE = saved
 
 
 if __name__ == "__main__":
