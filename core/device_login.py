@@ -140,11 +140,13 @@ def poll(state: str) -> dict[str, Any]:
         "x-domain": DOMAIN,
         "authorization": "Bearer " + token,
     }))
-    uid, nickname = "", ""
+    uid, nickname, uin = "", "", ""
     if astatus == 200 and isinstance(apayload.get("data"), dict):
         ad = apayload["data"]
         uid = str(ad.get("uid") or ad.get("userId") or ad.get("id") or "")
         nickname = str(ad.get("nickname") or ad.get("name") or "")
+        # uin 是网关冷却/限流矩阵的键，尽量从 account 接口取
+        uin = str(ad.get("uin") or ad.get("user_id") or ad.get("phone") or "")
     if not uid:
         # 兜底：从 JWT payload 取 uid
         try:
@@ -160,7 +162,7 @@ def poll(state: str) -> dict[str, Any]:
     with _lock:
         _sessions.pop(state, None)
     return {
-        "status": "ok", "uid": uid, "nickname": nickname,
+        "status": "ok", "uid": uid, "nickname": nickname, "uin": uin,
         "accessToken": token, "refreshToken": refresh,
         "expiresIn": int(data.get("expiresIn") or 0),
         "refreshExpiresIn": int(data.get("refreshExpiresIn") or 0),

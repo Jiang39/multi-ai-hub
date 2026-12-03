@@ -30,9 +30,19 @@ def install(result: dict[str, Any], label: str = "") -> dict[str, Any]:
     expires = now + int(result.get("expiresIn") or 28 * 86400) * 1000
     refresh_expires = now + int(result.get("refreshExpiresIn") or 30 * 86400) * 1000
 
-    # 保留已有池文件的 account 段（uin/nickname），只更新认证信息
+    # 保留已有池文件的 account 段（uin/nickname），只更新认证信息。
+    # uin 是冷却矩阵的键，设备授权的 account 接口不一定返回；旧池/备份里的
+    # uin 必须留住，否则重登后限流状态会按空 uin 记，面板与网关对不上。
     old = read_json(pool_file, {}) if pool_file.exists() else {}
     account = dict(old.get("account") or {})
+    if not account.get("uin"):
+        for bak in sorted(POOL_DIR.glob(f"pool-{short}.info.bak*")):
+            b = read_json(bak, {})
+            if (b.get("account") or {}).get("uin"):
+                account["uin"] = b["account"]["uin"]
+                break
+    if result.get("uin") and not account.get("uin"):
+        account["uin"] = str(result["uin"])
     account["uid"] = uid
     payload = {
         "account": account,
