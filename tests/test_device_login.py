@@ -59,12 +59,16 @@ class DevicePoolNameTests(unittest.TestCase):
             root = Path(td)
             (root / "accounts").mkdir()
             (root / "pool").mkdir()
-            saved = (dp.REGISTRY, dp.POOL_DIR, dp.SIGNIN_DIR, dp.HEALTH_FILE)
+            saved = (dp.REGISTRY, dp.POOL_DIR, dp.SIGNIN_DIR, dp.HEALTH_FILE, dp.ROOT)
             try:
                 dp.REGISTRY = root / "accounts" / "accounts.json"
                 dp.SIGNIN_DIR = root
                 dp.POOL_DIR = root / "pool"
                 dp.HEALTH_FILE = root / "health.json"
+                dp.ROOT = root  # install 会改 config，隔离到临时目录
+                (root / "config").mkdir()
+                (root / "config" / "workbuddy-gateway.json").write_text(
+                    json.dumps({"accounts": {"extraFiles": []}}), encoding="utf-8")
                 out = dp.install({
                     "uid": "new-uid-1234", "nickname": "180****0059",
                     "accessToken": "t", "refreshToken": "r",
@@ -74,8 +78,12 @@ class DevicePoolNameTests(unittest.TestCase):
                 self.assertNotIn("*", name)
                 self.assertEqual(name, "1800059")
                 self.assertEqual(out["name"], "1800059")
+                # 新池文件必须立即登记进 extraFiles，不等下一次 sync
+                cfg = json.loads((root / "config" / "workbuddy-gateway.json").read_text(encoding="utf-8"))
+                self.assertIn("runtime/pool/pool-new-uid-.info",
+                              cfg["accounts"]["extraFiles"])
             finally:
-                dp.REGISTRY, dp.POOL_DIR, dp.SIGNIN_DIR, dp.HEALTH_FILE = saved
+                dp.REGISTRY, dp.POOL_DIR, dp.SIGNIN_DIR, dp.HEALTH_FILE, dp.ROOT = saved
 
 
 if __name__ == "__main__":

@@ -569,7 +569,9 @@ def model_usage() -> dict:
     # uin -> 昵称：池文件给 uid↔uin，签到快照给 uid→名字（主号/新号/三号/四号）
     signin_names_map = signin_names()
     uin_names: dict[str, str] = {}
-    # 所有账号（来自 ratelimit.json 的 models/accounts 键 + 池文件），按 uin 排序
+    # 所有账号（来自 ratelimit.json 的 models/accounts 键 + 池文件），按 uin 排序。
+    # 设备授权登录的新号可能没有 uin（上游 account 接口不返回），此时用 uid
+    # 兜底，否则这些号在限流矩阵里完全消失——面板看起来像没纳管。
     accounts: set[str] = set()
     for key in live_models:
         accounts.add(key.split("|", 1)[0])
@@ -578,12 +580,15 @@ def model_usage() -> dict:
     for path in POOL_FILES_DIR.glob("pool-*.info"):
         try:
             acct = (json.loads(path.read_text(encoding="utf-8-sig")).get("account") or {})
-            if acct.get("uin"):
-                uin = str(acct["uin"])
-                accounts.add(uin)
-                uid = str(acct.get("uid") or "")
-                if uid and uid in signin_names_map:
-                    uin_names[uin] = signin_names_map[uid]
+            uid = str(acct.get("uid") or "")
+            uin = str(acct.get("uin") or "") or uid  # uid 兜底
+            if not uin:
+                continue
+            accounts.add(uin)
+            if uid and uid in signin_names_map:
+                uin_names[uin] = signin_names_map[uid]
+            elif uin == uid and isinstance(acct.get("nickname"), str):
+                uin_names[uin] = acct["nickname"]
         except Exception:
             pass
 

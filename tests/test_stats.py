@@ -71,6 +71,30 @@ class Fail429PatternTests(unittest.TestCase):
             self.assertIn(m.group(2), ("deepseek-v4.1-flash", "hy4flash-free"))
 
 
+class ModelMatrixUidFallbackTests(unittest.TestCase):
+    """设备授权新号没有 uin 时，限流矩阵必须用 uid 兜底展示。"""
+
+    def test_pool_account_without_uin_appears(self):
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "pool").mkdir()
+            (root / "pool" / "pool-abc12345.info").write_text(json.dumps({
+                "account": {"uid": "abc12345-full-uid", "nickname": "新号A", "uin": ""},
+                "auth": {"accessToken": "t"},
+            }), encoding="utf-8")
+            (root / "ratelimit.json").write_text("{}", encoding="utf-8")
+            (root / "gateway.log").write_text("", encoding="utf-8")
+            with patch.object(wd, "POOL_DIR", root), \
+                 patch.object(wd, "POOL_FILES_DIR", root / "pool"), \
+                 patch.object(wd, "RL_FILE", root / "ratelimit.json"), \
+                 patch.object(wd, "ACCOUNTS_FILE", root / "none.json"):
+                out = wd.model_usage()
+        accounts = {c["account"] for c in out["modelStatus"][0]["cells"]}
+        self.assertIn("abc12345-full-uid", accounts)
+
+
 class RouteLogUsageKeysTests(unittest.TestCase):
     """route_log 必须同时认适配器与原生层的 usage 键名，否则 WB 的 in/out 恒为空。"""
 

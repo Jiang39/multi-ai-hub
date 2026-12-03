@@ -860,7 +860,9 @@ function renderModelStatus(d) {
     items.flatMap(s => {
       const free = /hy4flash|free/i.test(s.model);
       return (s.cells || []).map((c, i) => {
-        const bal = credits.find(b => String(b.uin) === String(c.account));
+        // 设备授权的新号可能没有 uin，矩阵的 account 就是 uid；两种都要匹配
+        const bal = credits.find(b => String(b.uin) === String(c.account)) ||
+                    credits.find(b => String(b.uid || '').slice(0, 8) === String(c.account).slice(0, 8));
         const remain = bal && typeof bal.remain === 'number' ? fmt(bal.remain) : '—';
         const used = free ? '<span style="color:var(--ok)">免费</span>'
                           : (bal && typeof bal.used === 'number' ? fmt(bal.used) : '—');

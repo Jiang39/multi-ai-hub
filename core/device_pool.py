@@ -99,6 +99,17 @@ def install(result: dict[str, Any], label: str = "") -> dict[str, Any]:
         },
     }, backup=True)
 
+    # 网关只扫描 config 的 extraFiles 列表，不 glob 整个 pool 目录。
+    # 必须把新池文件登记进去，否则新号要等到下一次 MultiHubSync 任务才进反代池。
+    cfg_file = ROOT / "config" / "workbuddy-gateway.json"
+    cfg = read_json(cfg_file, {})
+    extra = list((cfg.get("accounts") or {}).get("extraFiles") or [])
+    entry_path = f"runtime/pool/{pool_file.name}"
+    if entry_path not in extra:
+        extra.append(entry_path)
+        cfg.setdefault("accounts", {})["extraFiles"] = sorted(extra)
+        write_json(cfg_file, cfg, backup=True)
+
     # 新号刚登录，清掉吊销状态（旧 uid 条目可能是之前失效时留下的）
     hp_data = read_json(HEALTH_FILE, {})
     if isinstance(hp_data, dict) and uid in hp_data:
