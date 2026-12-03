@@ -68,8 +68,10 @@ ALIAS_ROUTES: dict[str, tuple[tuple[str, str], ...]] = {
         ("xiaohuanxiong", "sn-deepseek-v4-1-flash-1017"),
         ("qwenwork", "deepseek-flash"),
     ),
+    # WorkBuddy 已升级到 glm-5.4（上游实测 5.4 可用、5.4-flash 不存在）；
+    # 其它平台没有 5.4，仍用各自 5.3。统一别名保持 glm-5.3 兼容现有客户端配置。
     "glm-5.3": (
-        ("workbuddy", "glm-5.3-flash"),
+        ("workbuddy", "glm-5.4"),
         ("traework", "glm-5.3"),
         ("xiaohuanxiong", "sn-glm-5-3"),
         ("qwenwork", "glm-5.3"),
@@ -757,6 +759,11 @@ PAGE = r"""<!DOCTYPE html>
     </div>
     <div class="panel" style="margin-top:14px">
       <div class="panel-head"><span class="panel-title">路由观测</span><span class="panel-note" id="route-meta">成功率 / 最近50</span></div>
+      <div style="padding:10px 14px 0">
+        <input id="release-session" placeholder="session hash / 会话键" style="width:60%;padding:6px;background:#1f2937;color:#e5e7eb;border:1px solid #374151;border-radius:6px">
+        <button onclick="releaseSession()" style="background:#b45309">释放会话绑定</button>
+        <span id="release-result" class="panel-note" style="margin-left:8px"></span>
+      </div>
       <div id="route-stats" class="dim" style="padding:14px">加载中…</div>
     </div>
     <div class="panel" style="margin-top:14px">
@@ -885,25 +892,50 @@ function renderModelStatus(d) {
 function renderAll() {
   if (CACHE.overview) renderCredits(CACHE.overview);
 }
-// 手动签到：调用真实签到脚本（全账号、幂等），后台执行不阻塞
+// 手动签到：调用真实签到脚本（全账号、幂等），轮询 /api/checkin/status 显示真实结果
 async function manualCheckin() {
   const btn = document.getElementById('checkin-btn');
   const old = btn.textContent;
   btn.disabled = true; btn.textContent = '签到中…';
+  const meta = document.getElementById('meta');
   try {
     const d = await (await fetch('/api/checkin', {method:'POST'})).json();
-    if (d.ok) {
-      btn.textContent = '已触发 ✓';
-      document.getElementById('meta').textContent = d.message + ' · 稍后刷新查看入账';
-    } else {
-      btn.textContent = old;
-      document.getElementById('meta').textContent = '签到触发失败：' + (d.error || '未知错误');
+    if (!d.ok) throw new Error(d.error || '触发失败');
+    meta.textContent = '签到已开始，正在等待脚本完成…';
+    // 2s × 最多 30 次（60s），真实结果由后台线程写入状态文件
+    for (let i = 0; i < 30; i++) {
+      await new Promise(r => setTimeout(r, 2000));
+      const s = await (await fetch('/api/checkin/status', {cache:'no-store'})).json();
+      // RUNNING/NONE 是未完成态，继续等
+      if (!s.at || s.result === 'NONE' || s.result === 'RUNNING') continue;
+      btn.textContent = s.ok ? '签到完成 ✓' : '签到异常';
+      meta.textContent = (s.report || s.result) + ' · ' + (s.status && s.status.today_checked_in ? '今日已签' : '');
+      btn.disabled = false;
+      return;
     }
+    btn.textContent = old;
+    meta.textContent = '签到仍在进行中，请稍后查看签到日志';
   } catch(e) {
     btn.textContent = old;
-    document.getElementById('meta').textContent = '签到请求失败：' + e;
+    meta.textContent = '签到请求失败：' + e;
   }
-  setTimeout(() => { btn.disabled = false; btn.textContent = old; }, 5000);
+  btn.disabled = false;
+}
+// 释放会话亲和绑定：切换话题/账号后主动清掉旧 sticky
+async function releaseSession() {
+  const input = document.getElementById('release-session');
+  const result = document.getElementById('release-result');
+  const session = (input.value || '').trim();
+  if (!session) { result.textContent = '请先填会话键'; return; }
+  try {
+    const d = await (await fetch('/api/session/release', {
+      method:'POST', headers:{'content-type':'application/json'},
+      body: JSON.stringify({session})
+    })).json();
+    result.textContent = d.ok ? ('已释放 ' + d.removed + ' 条') : ('失败：' + (d.error || '未知'));
+  } catch(e) {
+    result.textContent = '请求失败：' + e;
+  }
 }
 // --- 设备授权登录：不退出桌面客户端，扫码/验证码新增账号 ---
 let loginState = '', loginTimer = null;
@@ -1117,6 +1149,10 @@ class PanelHandler(LocalOnlyMixin, BaseHTTPRequestHandler):
             self._json(snap)
         elif path in ("/api/metrics", "/metrics"):
             self._metrics()
+        elif path == "/api/checkin/status":
+            from core.adapter import DATA_DIR
+            self._json(read_json(DATA_DIR / "checkin-manual-status.json",
+                                 {"ok": False, "result": "NONE", "at": 0}))
         elif path == "/api/aliases":
             self._json(self.svc.get_aliases())
         elif path == "/api/login/poll":
@@ -1193,22 +1229,94 @@ class PanelHandler(LocalOnlyMixin, BaseHTTPRequestHandler):
                 return
             from core import device_pool
             self._json(device_pool.install(data, str(data.get("label") or "")))
+        elif path == "/api/session/release":
+            data = self._read_body()
+            if data is None:
+                return
+            session = str(data.get("session") or "")
+            model = str(data.get("model") or "") or None
+            if not session:
+                self._json({"ok": False, "error": "缺少 session"}, 400)
+                return
+            # 转发到网关进程：网关内存里的 sticky 绑定只能由它自己清，
+            # 否则 30s 后 _save_loop 会把内存状态回写覆盖磁盘删除。
+            from urllib.error import URLError
+            from urllib.request import Request, urlopen
+            body = json.dumps({"session": session, "model": model}).encode("utf-8")
+            req = Request("http://127.0.0.1:8899/api/session/release", data=body,
+                          headers={"content-type": "application/json",
+                                   "host": "127.0.0.1:8899"}, method="POST")
+            try:
+                with urlopen(req, timeout=10) as resp:
+                    self._json(json.loads(resp.read().decode("utf-8")))
+            except (URLError, OSError, ValueError) as e:
+                self._json({"ok": False, "error": "网关释放失败：%s" % str(e)[:120]}, 502)
         elif path == "/api/checkin":
             # 真签到：调用 signin.py（全账号、幂等），不是 HubService.checkin 的只读状态。
             # 后台线程执行，避免签到脚本的长网络等待阻塞面板响应。
             import subprocess
             import threading
+            import time as _t
             script = ROOT / "signin" / "signin.py"
+            from core.adapter import DATA_DIR, write_json
+            status_file = DATA_DIR / "checkin-manual-status.json"
+            signin_log = ROOT / "signin" / "signin.log"
+            started = int(_t.time() * 1000)
+            # 立即写 RUNNING 覆盖上次残留；silent 模式报告只落 signin.log，不写 stdout
+            write_json(status_file, {"ok": False, "result": "RUNNING",
+                                     "report": "签到进行中", "at": started}, backup=False)
+            try:
+                offset = signin_log.stat().st_size if signin_log.exists() else 0
+            except OSError:
+                offset = 0
+
             def _run_checkin():
+                status = {"ok": False, "result": "ERROR", "report": "未执行", "at": int(_t.time() * 1000)}
                 try:
-                    subprocess.run([sys.executable, str(script), "silent"],
-                                   cwd=str(ROOT), timeout=600,
-                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                   check=False)
+                    p = subprocess.run([sys.executable, str(script), "silent"],
+                                       cwd=str(ROOT), timeout=600,
+                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                       check=False)
+                    # silent 报告格式：[YYYY-MM-DD HH:MM:SS] {json}，只取本次新增部分
+                    new = ""
+                    try:
+                        with signin_log.open("rb") as f:
+                            f.seek(offset)
+                            new = f.read().decode("utf-8", "replace")
+                    except OSError:
+                        pass
+                    # 只认汇总汇报：step / config_warning 也会写 JSON 行，末行未必是汇总。
+                    summary_results = ("ALL", "CLAIMED", "ALREADY", "INACTIVE", "NO_CAMPAIGN",
+                                       "ERROR", "UNKNOWN", "NETWORK", "TIMEOUT", "NEED_AUTH",
+                                       "NO_AUTH", "NO_SESSION", "AUTH_REJECTED", "NO_ACCOUNTS")
+                    d = None
+                    for ln in new.splitlines():
+                        if "] {" not in ln:
+                            continue
+                        try:
+                            row = json.loads(ln.split("] ", 1)[1])
+                        except ValueError:
+                            continue
+                        if isinstance(row, dict) and row.get("result") in summary_results \
+                                and "report" in row:
+                            d = row  # 取最后一个汇总行
+                    if d:
+                        status.update({"ok": bool(d.get("result") not in
+                                                  ("ERROR", "NO_AUTH", "NO_SESSION")),
+                                       "result": d.get("result"), "report": d.get("report"),
+                                       "status": d.get("status")})
+                    else:
+                        status["report"] = "签到完成但未找到汇总汇报（exit %s）" % p.returncode
+                except Exception as e:
+                    status["report"] = "签到执行异常：%s" % str(e)[:100]
+                status["at"] = int(_t.time() * 1000)
+                try:
+                    write_json(status_file, status, backup=False)
                 except Exception:
                     pass
+
             threading.Thread(target=_run_checkin, daemon=True, name="manual-checkin").start()
-            self._json({"ok": True, "message": "签到已开始，结果请稍后查看签到日志"})
+            self._json({"ok": True, "started_at": started, "message": "签到已开始，正在后台执行"})
         else:
             self._json({"error": "not found"}, 404)
 
@@ -1312,7 +1420,7 @@ class GatewayHandler(LocalOnlyMixin, BaseHTTPRequestHandler):
             if routes:
                 aff = affinity_keys(payload, self.headers.get("x-hub-session"))
                 router = get_sticky_router(routes)
-                picked = router.pick(aff, logged)
+                picked = router.pick(aff, logged, model=normalize_alias(model_name))
         if picked and picked[0] != "workbuddy":
             # 真流式：仅小浣熊 + 纯文本 + stream:true + 开关开启；失败自动回退聚合路径。
             if (payload.get("stream") is True and picked and picked[0] in ("xiaohuanxiong", "traework")
@@ -1535,8 +1643,9 @@ class GatewayHandler(LocalOnlyMixin, BaseHTTPRequestHandler):
         first_route 用于 Anthropic 端点已选好平台的场景（避免二次选择）。
         aff_keys 由调用方算好，保证 pick/advance 全程用同一套亲和键。
         """
-        from core.auto_route import (affinity_keys, current_config, filter_routes,
-                                     has_large_image, request_features, route_log, should_migrate)
+        from core.auto_route import (ErrorClass, affinity_keys, classify_error, current_config,
+                                     filter_routes, has_large_image, request_features,
+                                     route_log, should_migrate)
         from core.route_policy import get_sticky_router
 
         feature = request_features(payload)
@@ -1560,7 +1669,7 @@ class GatewayHandler(LocalOnlyMixin, BaseHTTPRequestHandler):
 
         result: dict[str, Any] = {}
         keys = aff_keys or affinity_keys(payload)
-        pid, mid = first_route or router.pick(keys, logged)
+        pid, mid = first_route or router.pick(keys, logged, model=normalize_alias(model))
         reason = feature if not first_route else "pinned-by-anthropic"
         tried: list[str] = []
         for _ in range(len(routes) + 1):
@@ -1571,13 +1680,15 @@ class GatewayHandler(LocalOnlyMixin, BaseHTTPRequestHandler):
             err = result.get("error") or {}
             empty = "error" not in result and not _has_answer_content(_openai_to_anthropic(result, mid))
             ok = "error" not in result and not empty
-            transient = should_migrate(result) if "error" in result else empty
+            err_cls = classify_error(result) if "error" in result or empty else ""
+            transient = err_cls == ErrorClass.EDGE if "error" in result else empty
             if ok:
                 GOVERNANCE.note_platform_success(pid)
             elif transient:
                 GOVERNANCE.note_platform_failure(pid, str(err.get("message") or err.get("type") or "empty"))
             route_log(endpoint=endpoint, session_hash=shash, platform=pid, model=mid,
-                      reason=reason, ok=ok, error_type="" if ok else str(err.get("type") or "empty_content"),
+                      reason=reason, ok=ok,
+                      error_type="" if ok else (err_cls or str(err.get("type") or "empty_content")),
                       usage=result.get("usage") if isinstance(result.get("usage"), dict) else None,
                       request_id=request_id)
             if ok:
@@ -1588,7 +1699,7 @@ class GatewayHandler(LocalOnlyMixin, BaseHTTPRequestHandler):
                 break  # 参数/认证错误，换平台无意义
             if has_large_image(payload):
                 break  # 大图片重试会重复传输，且容易再次超限；直接把错误返回给客户端
-            pid, mid = router.advance(keys, logged)
+            pid, mid = router.advance(keys, logged, model=normalize_alias(model))
             reason = "fallback"  # 之后的尝试记为失败迁移，便于观测
         if "error" in result and isinstance(result.get("error"), dict):
             result["error"].setdefault("tried_platforms", tried)
@@ -1604,6 +1715,21 @@ class GatewayHandler(LocalOnlyMixin, BaseHTTPRequestHandler):
         if self._reject_foreign_request():
             return
         path = urlparse(self.path).path
+        if path == "/api/session/release":
+            # 在网关进程内清 sticky（内存 + 磁盘）：面板进程无法清另一个进程的内存，
+            # 且网关 _save_loop 会把内存状态回写覆盖，必须从网关侧处理。
+            data = self._read_body()
+            if data is None:
+                return
+            from core.auto_route import release_session
+            session = str(data.get("session") or "")
+            model = str(data.get("model") or "") or None
+            if not session:
+                self._json({"ok": False, "error": "缺少 session"}, 400)
+                return
+            removed = release_session(session, model)
+            self._json({"ok": True, "removed": removed})
+            return
         if path in ANTHROPIC_PATHS:
             n = 0
             try:

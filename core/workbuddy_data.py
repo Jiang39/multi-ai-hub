@@ -15,6 +15,8 @@ import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+from .models import money
+
 ROOT = Path(__file__).resolve().parent.parent
 POOL_DIR = ROOT / "runtime"
 POOL_FILES_DIR = POOL_DIR / "pool"
@@ -101,21 +103,23 @@ def fetch_credits(account: dict) -> dict:
             packages.append(
                 {
                     "code": str(pkg.get("PackageCode") or "")[:28],
-                    "total": float(pkg.get("CycleTotalCapacity") or 0),
-                    "remain": float(pkg.get("CycleRemainCapacity") or 0),
-                    "used": float(pkg.get("CycleUsedCapacity") or 0),
+                    "total": money(pkg.get("CycleTotalCapacity") or 0),
+                    "remain": money(pkg.get("CycleRemainCapacity") or 0),
+                    "used": money(pkg.get("CycleUsedCapacity") or 0),
                 }
             )
         except (TypeError, ValueError):
             continue
 
-    total = sum(p["total"] for p in packages)
-    remain = sum(p["remain"] for p in packages)
+    # 用 Decimal 求和再量化，避免多个积分包浮点累加出尾数
+    from decimal import Decimal
+    total = money(sum((Decimal(str(p["total"])) for p in packages), Decimal(0)))
+    remain = money(sum((Decimal(str(p["remain"])) for p in packages), Decimal(0)))
     return {
         "ok": True,
         "total": total,
         "remain": remain,
-        "used": max(total - remain, 0.0),
+        "used": money(max(total - remain, 0.0)),
         "packages": packages,
         "reported": data.get("TotalCredits"),
     }
@@ -167,13 +171,14 @@ def usage_stats() -> dict:
     """
     import re
     from datetime import date, timedelta, timezone
+    from decimal import Decimal
 
     local_tz = timezone(timedelta(hours=8))
     pattern = re.compile(
         r"^\[(\d{4}-\d{2}-\d{2})T(\d{2}):(\d{2}):(\d{2})\.\d+Z\]"
         r".*?credit=([0-9.]+)"
     )
-    by_day: dict[str, float] = {}
+    by_day: dict[str, Decimal] = {}
     for name in ("gateway.log", "gateway.log.1", "gateway.log.2"):
         path = POOL_DIR / name
         if not path.exists():
@@ -195,12 +200,12 @@ def usage_stats() -> dict:
             except ValueError:
                 continue
             day = dt.date().isoformat()
-            by_day[day] = by_day.get(day, 0.0) + float(credit)
+            by_day[day] = by_day.get(day, Decimal(0)) + Decimal(credit)
 
     today = datetime.now(local_tz).date()
 
     def window(days: int) -> float:
-        s = 0.0
+        s = Decimal(0)
         for day, value in by_day.items():
             try:
                 age = (today - date.fromisoformat(day)).days
@@ -208,17 +213,17 @@ def usage_stats() -> dict:
                 continue
             if 0 <= age < days:
                 s += value
-        return round(s, 2)
+        return money(s)
 
     last7 = window(7)
     last30 = window(30)
     return {
-        "today": round(by_day.get(today.isoformat(), 0.0), 2),
+        "today": money(by_day.get(today.isoformat(), Decimal(0))),
         "last7": last7,
         "last30": last30,
-        "by_day": dict(sorted(by_day.items())),
+        "by_day": {d: money(v) for d, v in sorted(by_day.items())},
         "since": min(by_day) if by_day else None,
-        "log_total": round(sum(by_day.values()), 2),
+        "log_total": money(sum(by_day.values(), Decimal(0))),
     }
 
 
@@ -234,12 +239,13 @@ def signin_gains() -> dict:
     """
     import re
     from datetime import date, timedelta, timezone
+    from decimal import Decimal
 
     local_tz = timezone(timedelta(hours=8))
     path = SIGNIN_LOG
     # (day, account) -> {"checkin": 当日签到分(取一次), "extra": 礼物+任务(累加)}
     per: dict[tuple[str, str], dict[str, int]] = {}
-    by_day: dict[str, float] = {}
+    by_day: dict[str, Decimal] = {}
 
     def parse_report(report: str, slot: dict[str, int]) -> None:
         """解析一轮汇报：签到分当天取 max，礼物/任务/连登兑换按轮累加。"""
@@ -286,12 +292,12 @@ def signin_gains() -> dict:
                 parse_report(str(account.get("report") or ""), slot)
 
     for (day, _), vals in per.items():
-        by_day[day] = by_day.get(day, 0.0) + vals["checkin"] + vals["extra"]
+        by_day[day] = by_day.get(day, Decimal(0)) + Decimal(vals["checkin"] + vals["extra"])
 
     today = datetime.now(local_tz).date()
 
     def window(days: int) -> float:
-        s = 0.0
+        s = Decimal(0)
         for day, value in by_day.items():
             try:
                 age = (today - date.fromisoformat(day)).days
@@ -299,13 +305,13 @@ def signin_gains() -> dict:
                 continue
             if 0 <= age < days:
                 s += value
-        return round(s, 2)
+        return money(s)
 
     return {
-        "today": round(by_day.get(today.isoformat(), 0.0), 2),
+        "today": money(by_day.get(today.isoformat(), Decimal(0))),
         "last7": window(7),
         "last30": window(30),
-        "by_day": dict(sorted(by_day.items())),
+        "by_day": {d: money(v) for d, v in sorted(by_day.items())},
         "since": min(by_day) if by_day else None,
     }
 
@@ -336,6 +342,10 @@ def model_usage() -> dict:
         if name not in model_totals:
             model_totals[name] = {"req": 0, "ok": 0, "credit": 0.0, "rate429": 0}
         return model_totals[name]
+
+    # Decimal 累加器（键与 stats/model_totals 相同），输出时再 money() 转 float
+    from decimal import Decimal
+    _credit_acc: dict[str, Decimal] = {}
 
     req_re = re.compile(r"^\[(.*?)\] → (?:流式|非流式) model=(\S+) account=(\S+)")
     # ← 行现带 account=...（并发下不再靠「最近的 →」猜账号）；旧日志无此字段，回退 cur_acct
@@ -371,15 +381,17 @@ def model_usage() -> dict:
                 continue
             m = ok_re.match(line)
             if m and cur_model:
-                credit = float(m.group(4))
+                credit = Decimal(m.group(4))
                 row_acct = m.group(3) or cur_acct
                 mm = mslot(m.group(2))
                 mm["ok"] += 1
-                mm["credit"] += credit
+                _credit_acc[f"model|{m.group(2)}"] = _credit_acc.get(
+                    f"model|{m.group(2)}", Decimal(0)) + credit
                 if "deepseek" in cur_model and row_acct:
                     s = slot(row_acct)
                     s["ok"] += 1
-                    s["credit"] += credit
+                    _credit_acc[f"acct|{row_acct}"] = _credit_acc.get(
+                        f"acct|{row_acct}", Decimal(0)) + credit
 
     # uin -> 昵称：池文件给 uid↔uin，签到快照给 uid→中文名（主号/新号/三号）
     # 池文件里的 nickname 是加密信封解不开，所以用签到快照的名字
@@ -458,7 +470,7 @@ def model_usage() -> dict:
             "name": names.get(acct, "") or acct,
             "req": s["req"],
             "ok": s["ok"],
-            "credit": round(s["credit"], 2),
+            "credit": money(_credit_acc.get(f"acct|{acct}", Decimal(0))),
             "rate429": s["rate429"],
             "last429": last429,
             "cooling": cooling,
@@ -468,7 +480,7 @@ def model_usage() -> dict:
         })
 
     totals = {
-        name: {**v, "credit": round(v["credit"], 2)}
+        name: {**v, "credit": money(_credit_acc.get(f"model|{name}", Decimal(0)))}
         for name, v in sorted(model_totals.items(), key=lambda x: -x[1]["req"])
     }
 

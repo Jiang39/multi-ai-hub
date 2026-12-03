@@ -49,7 +49,7 @@ class WorkBuddyAdapter(PlatformAdapter):
     platform = PLATFORM
     display_name = "WorkBuddy（腾讯）"
     declared_models = (
-        "deepseek-v4.1-flash", "hy4flash-free", "glm-5.3-flash",
+        "deepseek-v4.1-flash", "hy4flash-free", "glm-5.4",
         "kimi-k3-1", "deepseek-v4-pro",
     )
 

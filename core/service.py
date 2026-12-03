@@ -15,7 +15,7 @@ from typing import Any
 from . import workbuddy_data as wd
 from .adapter import DATA_DIR, PlatformAdapter, read_json, write_json
 from .governance import GOVERNANCE, RATE_GATE, parse_retry_ms
-from .models import Account, Credits, SigninResult, account_to_dict, credits_to_dict
+from .models import Account, Credits, SigninResult, account_to_dict, credits_to_dict, money
 
 TZ_CN = timezone(timedelta(hours=8))
 SNAPSHOT_FILE = DATA_DIR / "credits-history.json"
@@ -133,19 +133,21 @@ class HubService:
         except Exception:
             by_day = {}
         # 新框架 hub.py checkin 的收益（Trae/小浣熊等）
+        from decimal import Decimal
+        by_day_dec = {k: Decimal(str(v or 0)) for k, v in by_day.items()}
         for line in self._read_signin_log():
             d = str(line.get("at", ""))[:10]
             if not d or line.get("status") not in ("CLAIMED", "ALREADY", "OK"):
                 continue
             try:
-                gained = float(line.get("gained") or 0)
+                gained = Decimal(str(line.get("gained") or 0))
             except (TypeError, ValueError):
                 continue
             if gained > 0:
-                by_day[d] = by_day.get(d, 0.0) + gained
+                by_day_dec[d] = by_day_dec.get(d, Decimal(0)) + gained
         today = datetime.now(TZ_CN).strftime("%Y-%m-%d")
-        return {"today": round(by_day.get(today, 0.0), 2),
-                "byDay": {k: round(v, 2) for k, v in by_day.items()}}
+        return {"today": money(by_day_dec.get(today, Decimal(0))),
+                "byDay": {k: money(v) for k, v in by_day_dec.items()}}
 
     def today_usage(self) -> dict[str, Any]:
         # 协议待补阶段没有网关日志，返回 0 而不是编造
@@ -158,8 +160,9 @@ class HubService:
             u = wb.usage_stats()
             g = self.today_gains()  # 与面板今日签到同源（含非 WorkBuddy 平台）
             gb = g.get("byDay") or {}
-            g7 = sum(v for d, v in gb.items() if self._within(d, 7))
-            g30 = sum(v for d, v in gb.items() if self._within(d, 30))
+            from decimal import Decimal
+            g7 = money(sum((Decimal(str(v)) for d, v in gb.items() if self._within(d, 7)), Decimal(0)))
+            g30 = money(sum((Decimal(str(v)) for d, v in gb.items() if self._within(d, 30)), Decimal(0)))
             # 用户只使用反代、不使用小浣熊客户端，bills 流水即网关消耗，可与 WB 合并。
             try:
                 import importlib
@@ -169,27 +172,28 @@ class HubService:
             except Exception:
                 xhx_by_day = {}
             wb_by_day = u.get("by_day", {}) or {}
-            merged: dict[str, float] = {}
+            merged: dict[str, Decimal] = {}
             for day, value in {**wb_by_day}.items():
-                merged[day] = merged.get(day, 0.0) + float(value or 0)
+                merged[day] = merged.get(day, Decimal(0)) + Decimal(str(value or 0))
             for day, value in xhx_by_day.items():
-                merged[day] = merged.get(day, 0.0) + float(value or 0)
-            merged = {k: round(v, 2) for k, v in sorted(merged.items())}
+                merged[day] = merged.get(day, Decimal(0)) + Decimal(str(value or 0))
+            merged = {k: money(v) for k, v in sorted(merged.items())}
             today = datetime.now(TZ_CN).date().isoformat()
 
             def window(days: int) -> float:
-                return round(sum(v for d, v in merged.items()
-                                 if 0 <= (datetime.now(TZ_CN).date()
-                                          - datetime.strptime(d, "%Y-%m-%d").date()).days < days), 2)
+                return money(sum((Decimal(str(v)) for d, v in merged.items()
+                                  if 0 <= (datetime.now(TZ_CN).date()
+                                           - datetime.strptime(d, "%Y-%m-%d").date()).days < days),
+                                 Decimal(0)))
 
             # token 用量仅作参考展示（各平台计价不同，不换算成 credit）。
             pu = self.platform_usage().get("window", {}).get("today") or {}
             token_today = {k: pu.get(k, 0) for k in ("calls", "in", "out")}
             return {
-                "today": round(merged.get(today, 0.0), 2),
+                "today": money(merged.get(today, 0.0)),
                 "last7": window(7), "last30": window(30), "by_day": merged,
-                "gains_today": g.get("today", 0.0), "gains_last7": round(g7, 2),
-                "gains_last30": round(g30, 2),
+                "gains_today": money(g.get("today", 0.0)), "gains_last7": g7,
+                "gains_last30": g30,
                 "token_today": token_today,
                 "xhx_by_day": xhx_by_day,
                 "xhx_today": xhx_by_day.get(today, 0.0),
@@ -204,7 +208,9 @@ class HubService:
     def platform_usage(self) -> dict[str, Any]:
         """从 route-log 聚合各平台 token/credit 用量（非 WorkBuddy 也可见）。"""
         from .auto_route import LOG_FILE
+        from decimal import Decimal
         per: dict[str, dict[str, Any]] = {}
+        credit_acc: dict[str, Decimal] = {}
         seen: set[tuple[Any, ...]] = set()
         try:
             for log_path in (LOG_FILE, Path(f"{LOG_FILE}.1"), Path(f"{LOG_FILE}.2")):
@@ -228,10 +234,9 @@ class HubService:
                     slot["calls"] += 1
                     tin = int(r.get("in") or 0)
                     tout = int(r.get("out") or 0)
-                    credit = float(r.get("credit") or 0)
                     slot["in"] += tin
                     slot["out"] += tout
-                    slot["credit"] += credit
+                    credit_acc[p] = credit_acc.get(p, Decimal(0)) + Decimal(str(r.get("credit") or 0))
                     day = str(r.get("ts") or "")[:10]
                     if day:
                         dslot = slot["by_day"].setdefault(day, {"calls": 0, "in": 0, "out": 0})
@@ -256,6 +261,8 @@ class HubService:
                         for k in agg:
                             agg[k] += d[k]
             summary[label] = agg
+        for p, slot in per.items():
+            slot["credit"] = money(credit_acc.get(p, Decimal(0)))
         return {"platforms": per, "window": summary, "ok": True}
 
     @staticmethod
@@ -405,6 +412,13 @@ class HubService:
             limited, err_msg = self._is_rate_limited(result)
             if "error" not in result:
                 GOVERNANCE.note_success(platform, acct.uid)
+                return result
+            from .auto_route import ErrorClass, classify_error
+            err_cls = classify_error(result)
+            result["error"]["class"] = err_cls  # 仅观测，不改状态/换号逻辑
+            # 请求级错误（参数/内容）不是账号或渠道的问题：不记失败、不罚账号，
+            # 直接返回给客户端。否则一次 400 会把健康账号逐步推入自动停用。
+            if err_cls == ErrorClass.REQUEST:
                 return result
             # preflight 拦截是已知冷却，不算新的上游失败，避免误触发自动停用
             if not preflight_blocked:

@@ -68,6 +68,7 @@ from contextlib import closing, contextmanager
 from datetime import date, datetime
 
 DEFAULT_ENDPOINT = "https://copilot.tencent.com"
+NIGHT_RETRY_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "night-retry.json")
 AUTH_BASENAME = os.path.join("CodeBuddyExtension", "Data", "Public", "auth", "workbuddy-desktop.info")
 # Linux 没有桌面端，入口是 CodeBuddy CLI；它写出的凭据文件名不同、放在 XDG 数据目录
 # （issue #4 实测：~/.local/share/CodeBuddyExtension/Data/Public/auth/Tencent-Cloud.coding-copilot.info，
@@ -1389,6 +1390,19 @@ def _record_account_run(name, out, code, expected):
                         timespec="seconds")
                     entry["last_result"] = str(out.get("result") or "UNKNOWN")[:64]
                     entry["last_code"] = as_int(code, 0)
+                    # 今日尝试次数：成功清零，失败+1（#4 21:00 补跑判据）。
+                    # 旧 accounts.json 无字段时按默认值处理，不破坏现有注册表。
+                    today = datetime.now().strftime("%Y-%m-%d")
+                    result = str(out.get("result") or "UNKNOWN")
+                    if result in ("CLAIMED", "ALREADY"):
+                        entry["checkin_attempts_today"] = 0
+                        entry["checkin_last_attempt_date"] = today
+                    elif result in ("ERROR", "UNKNOWN", "NETWORK", "TIMEOUT"):
+                        if entry.get("checkin_last_attempt_date") != today:
+                            entry["checkin_attempts_today"] = 0
+                        entry["checkin_attempts_today"] = as_int(
+                            entry.get("checkin_attempts_today"), 0) + 1
+                        entry["checkin_last_attempt_date"] = today
                     break
             else:
                 return
@@ -1396,6 +1410,83 @@ def _record_account_run(name, out, code, expected):
     except Exception:
         # 记状态是尽力而为：锁超时、磁盘满、清单损坏都不能拖垮本轮签到。
         return
+
+
+def _night_retry_date() -> str:
+    """读今日已补跑的日期（独立文件，不受注册表锁/损坏影响）。"""
+    try:
+        with open(NIGHT_RETRY_FILE, "r", encoding="utf-8") as f:
+            d = json.load(f)
+        return str(d.get("date") or "") if isinstance(d, dict) else ""
+    except (OSError, ValueError):
+        return ""
+
+
+def _mark_night_retried() -> None:
+    """落盘今日已补跑标记（best-effort，失败不影响本轮结果）。"""
+    try:
+        with open(NIGHT_RETRY_FILE, "w", encoding="utf-8") as f:
+            json.dump({"date": datetime.now().strftime("%Y-%m-%d")}, f)
+    except OSError:
+        pass
+
+
+def _night_retry_due(out, entry, action) -> bool:
+    """21:00 后本轮未签、且今天尚未补跑过时，补跑一次（每天最多补跑一次）。
+
+    判据刻意不看「当日总尝试次数」：白天失败过正是最需要晚间补跑的场景，
+    用总次数会把这种情况排除掉。改用独立状态文件记录哪天已经补跑过，
+    不与注册表写入绑定——注册表锁超时时仍能保证「每天最多补跑一次」。
+    """
+    if action not in ("auto", "silent", "silent-all", "auto-all") and action not in POLL_ACTIONS:
+        return False
+    if datetime.now().hour < 21:
+        return False
+    result = str((out or {}).get("result") or "")
+    if result not in ("NETWORK", "TIMEOUT", "ERROR", "UNKNOWN"):
+        return False
+    if (out or {}).get("skipped"):
+        return False
+    return _night_retry_date() != datetime.now().strftime("%Y-%m-%d")
+
+
+def _merge_night_retry(out, retry_out, retry_code):
+    """把补跑结果合回报告：成功用新结果；失败保留原文案并标 skipped/night_retried。
+
+    needs_attention 一律按最终 result 由 emit 判定——认证失败（NO_SESSION 等）
+    必须继续告警，不能因为「补跑过」就被吞掉。
+    """
+    merged = dict(out or {})
+    result = str((retry_out or {}).get("result") or "")
+    merged["night_retried"] = True  # 由 _record_account_run 落盘为今日已补跑标记
+    if retry_code == 0 and result in ("CLAIMED", "ALREADY"):
+        merged.update({k: v for k, v in retry_out.items()
+                       if k not in ("report", "growth", "growth_result", "growth_credits")})
+        merged["report"] = str(out.get("report") or "") + "；21:00 补跑成功"
+        merged["skipped"] = False
+        merged["needs_attention"] = False
+    elif result in ("NO_SESSION", "AUTH_REJECTED", "FORBIDDEN", "NO_AUTH"):
+        # 补跑暴露出认证失效：必须覆盖原 result，让 emit 正确亮红灯提示重登
+        merged.update({k: v for k, v in retry_out.items()
+                       if k not in ("growth", "growth_result", "growth_credits")})
+        merged["skipped"] = True
+        merged["night_retried"] = True
+    else:
+        merged["skipped"] = True  # 保留原 result/report，只标补跑仍未成功
+        # 不清除 needs_attention：认证失败等仍需告警，由 emit 按 result 判定
+    return merged
+
+
+def _maybe_night_retry(action, out, entry, headers, endpoint):
+    """在 silent 主逻辑后按需补跑一次 run_auto（幂等），返回合并后的 (code, out)。"""
+    if not _night_retry_due(out, entry, action):
+        return 0, out
+    _mark_night_retried()  # 先落标记：即使后续崩溃/落盘失败也不会当天重复补跑
+    try:
+        rcode, rout = run_auto(headers, endpoint)
+    except Exception as e:
+        return 0, dict(out, skipped=True, night_retried=True, retry_error=type(e).__name__)
+    return rcode, _merge_night_retry(out, rout, rcode)
 
 
 def build_headers(session):
@@ -1773,9 +1864,18 @@ def emit(out, action):
     """
     if isinstance(out, dict):
         out = dict(out)
-        out.setdefault("needs_attention", out.get("result") in (
-            "ERROR", "UNKNOWN", "NETWORK", "TIMEOUT", "NO_AUTH", "NO_SESSION",
-            "AUTH_ERROR", "AUTH_REJECTED", "FORBIDDEN"))
+        # 认证失败无论如何都要告警（重登是用户必须处理的动作），即使已补跑过。
+        # 其它 SKIPPED（补跑仍未签）才清 needs_attention，避免每天亮红灯。
+        attention_results = ("ERROR", "UNKNOWN", "NETWORK", "TIMEOUT",
+                             "NO_AUTH", "NO_SESSION", "AUTH_ERROR",
+                             "AUTH_REJECTED", "FORBIDDEN")
+        auth_results = ("NO_AUTH", "NO_SESSION", "AUTH_ERROR", "AUTH_REJECTED", "FORBIDDEN")
+        if out.get("result") in auth_results:
+            out["needs_attention"] = True
+        elif out.get("skipped"):
+            out["needs_attention"] = False
+        else:
+            out.setdefault("needs_attention", out.get("result") in attention_results)
     if _config_warning and isinstance(out, dict):
         out = dict(out, config_warning=_config_warning)
     payload = _dumps(out)
@@ -2321,8 +2421,31 @@ def run_growth(headers, endpoint):
                          **({"failures": failures} if failures else {})}
 
 
+_STATUS_FIELDS = ("today_checked_in", "active", "streak_days", "total_credits",
+                  "is_streak_day", "next_streak_day")
+
+
+def _status_fields(body) -> dict:
+    """从签到状态接口提取可回读字段，附加到报告 status 键。"""
+    if not isinstance(body, dict):
+        return {}
+    return {k: body[k] for k in _STATUS_FIELDS if k in body}
+
+
 def run_auto(headers, endpoint):
-    """每日自动化主逻辑：查状态→未签才领→返回一行汇报。"""
+    """每日自动化主逻辑：查状态→未签才领→返回一行汇报。
+
+    所有返回报告的 status 键回读状态接口字段（#4），供面板手动签到轮询展示真实
+    签到状态；不改变 result/report 文案，兼容既有消费者。
+    """
+    holder: list = [{}]
+    code, out = _run_auto_inner(headers, endpoint, holder)
+    if isinstance(out, dict):
+        out.setdefault("status", holder[0])
+    return code, out
+
+
+def _run_auto_inner(headers, endpoint, status_holder):
     scode, sbody = post(endpoint + "/v2/billing/meter/checkin-activity-status", headers, retry=True)
 
     if scode == CODE_BUDGET_OUT:
@@ -2347,6 +2470,7 @@ def run_auto(headers, endpoint):
         }
 
     status = sbody if isinstance(sbody, dict) else {}
+    status_holder[0] = _status_fields(status)
     active = dig(status, "active")
     activity_name = dig(status, "activity_name")
 
@@ -2379,6 +2503,7 @@ def run_auto(headers, endpoint):
     if credit is not None:
         scode2, sbody2 = post(endpoint + "/v2/billing/meter/checkin-activity-status", headers, retry=True)
         fresh = sbody2 if (200 <= scode2 < 300 and isinstance(sbody2, dict)) else status
+        status_holder[0] = _status_fields(fresh)  # 领取后回读，反映最新状态
         streak_days = dig(fresh, "streak_days") or dig(status, "streak_days")
         total_credits = dig(fresh, "total_credits")
         is_streak_day = dig(fresh, "is_streak_day")
@@ -2704,6 +2829,11 @@ def _run_one_account(action, auth_file, label=None, entry=None):
     # 只有具名账号（绑定过的）才带 uid 提示：没绑账号时输出与原来保持一致。
     out_entry = {"uid_hint": _uid_hint(session["account"].get("uid"))} if label else {}
     code, out, quiet, steps = _dispatch(action, headers, endpoint)
+    # 21:00 后未签且今日只尝试过 1 次：在同一次 silent 调用内补跑一次（#4）。
+    if isinstance(out, dict):
+        retry_code, out = _maybe_night_retry(action, out, entry, headers, endpoint)
+        if out.get("skipped"):
+            quiet = False  # 补跑仍失败也要落盘，保证有迹可查
     out = dict(out_entry, **out) if isinstance(out, dict) else out
     return code, out, quiet, steps
 

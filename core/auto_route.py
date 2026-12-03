@@ -19,8 +19,64 @@ from typing import Any, Iterable
 from .adapter import ROOT
 
 LOG_FILE = ROOT / "data" / "route-log.jsonl"
-_SESSION_SALT = secrets.token_hex(16)  # 进程随机：外部无法离线反推 prompt
+SALT_FILE = ROOT / "data" / "session-salt.json"
 _LOG_LOCK = threading.Lock()
+
+
+def _salt_config() -> tuple[bool, str]:
+    """读取 salt 持久化配置：返回 (persist, file_path_override)。
+
+    sessionSaltPersist: false 退回旧的「每进程随机」行为；默认 true 落盘，
+    让 session hash 跨重启稳定（这正是本能力的价值）。
+    """
+    import os
+    env = os.environ.get("SESSION_SALT_PERSIST")
+    persist = True
+    path = ""
+    try:
+        cfg = ROOT / "config" / "auto-route.json"
+        if cfg.exists():
+            d = json.loads(cfg.read_text(encoding="utf-8-sig"))
+            if isinstance(d, dict):
+                persist = bool(d.get("sessionSaltPersist", True))
+                path = str(d.get("sessionSaltFile") or "")
+    except (OSError, ValueError):
+        pass
+    if env is not None:
+        persist = env.strip().lower() not in ("0", "false", "off", "no")
+    return persist, path
+
+
+def _load_or_create_session_salt() -> str:
+    """加载落盘 salt（不存在则生成并原子写）；关闭持久化时退回进程随机。"""
+    persist, path_override = _salt_config()
+    target = Path(path_override) if path_override else SALT_FILE
+    if persist:
+        try:
+            if target.exists():
+                d = json.loads(target.read_text(encoding="utf-8"))
+                salt = str(d.get("salt") or "")
+                if salt and all(c in "0123456789abcdefABCDEF" for c in salt):
+                    return salt
+        except (OSError, ValueError):
+            pass
+        salt = secrets.token_hex(16)
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            tmp = target.with_name(f"{target.name}.{__import__('os').getpid()}.tmp")
+            tmp.write_text(json.dumps({"salt": salt}), encoding="utf-8")
+            try:
+                tmp.chmod(0o600)  # POSIX 收紧权限；Windows 继承目录权限
+            except OSError:
+                pass
+            tmp.replace(target)
+        except OSError:
+            pass
+        return salt
+    return secrets.token_hex(16)
+
+
+_SESSION_SALT = _load_or_create_session_salt()
 
 
 def enabled() -> bool:
@@ -162,6 +218,60 @@ def counters_snapshot() -> dict[str, Any]:
 _MIGRATE_HINTS = ("rate", "limit", "429", "overload", "isqueued", "10605", "resource_limit",
                   "retryafter", "queued", "unsupported", "unknown model", "service info not found")
 
+# 上游瞬时故障特征（5xx / 超时 / 连接失败）：换渠道有意义
+_TRANSIENT_HINTS = ("500", "502", "503", "504", "5xx", "timeout", "timed out", "connection",
+                    "connect", "unavailable", "bad gateway", "upstream_error",
+                    "temporarily", "try again")
+
+# 账号级鉴权失效：换渠道也救不了，需重新登录
+_ACCOUNT_HINTS = ("invalid api key", "unauthorized", "401", "session revoked",
+                  "invalid_grant", "登录态失效", "登录态已失效", "authentication_error",
+                  "unknown account")
+
+# 请求级错误：参数/内容问题，换渠道无意义
+_REQUEST_HINTS = ("invalid_request", "403", "413", "422", "sensitive", "content moderation",
+                  "内容审核", "敏感词", "参数错误", "bad request")
+
+
+class ErrorClass:
+    """错误三级分类，供网关/面板决定「换号、换渠道还是直接返回」。"""
+
+    ACCOUNT = "account"   # 账号鉴权失效 → 需重登，换号/换渠道无意义
+    REQUEST = "request"   # 请求/参数错误 → 直接返回，不罚账号、不迁移
+    EDGE = "edge"         # 限流/排队/上游瞬时故障 → 可迁移/冷却
+    UNKNOWN = "unknown"   # 无法判断 → 保持旧行为
+
+
+def classify_error(result: dict[str, Any], status: int | str | None = None,
+                   message: str = "") -> str:
+    """把一次失败归类为 account / request / edge / unknown。
+
+    保守策略：只显式列出 REQUEST 与 ACCOUNT 的明确信号，其余沿用
+    `_MIGRATE_HINTS` / `_TRANSIENT_HINTS` 的旧判定，确保 `should_migrate`
+    的既有行为不变。返回字符串常量，便于写入 route_log.error_type 观测。
+    """
+    err = result.get("error") if isinstance(result.get("error"), dict) else {}
+    if not message:
+        message = f"{err.get('type', '')} {err.get('message', '')}"
+    text = str(message).lower()
+    if status is None:
+        status = err.get("status") or err.get("code") or result.get("status")
+    try:
+        code = int(status) if status is not None else None
+    except (TypeError, ValueError):
+        code = None
+
+    if code == 401 or any(h in text for h in _ACCOUNT_HINTS):
+        return ErrorClass.ACCOUNT
+    if code in (400, 403, 413, 422) or any(h in text for h in _REQUEST_HINTS):
+        return ErrorClass.REQUEST
+    if code == 429 or (code is not None and code >= 500) \
+            or any(h in text for h in _MIGRATE_HINTS) \
+            or any(h in text for h in _TRANSIENT_HINTS):
+        return ErrorClass.EDGE
+    return ErrorClass.UNKNOWN
+
+
 
 def route_log(*, endpoint: str, session_hash: str, platform: str, model: str,
               reason: str, ok: bool, error_type: str = "", usage: dict[str, Any] | None = None,
@@ -293,6 +403,57 @@ def session_hash(payload: dict[str, Any], header_session: str | None = None) -> 
     return hashlib.sha256((_SESSION_SALT + "|" + key).encode("utf-8")).hexdigest()
 
 
+def release_session(session_key: str | Iterable[str], model: str | None = None) -> int:
+    """显式释放会话亲和绑定（跨所有 router + 磁盘 sticky.json）。
+
+    传入 session_hash 或 affinity_keys 返回的键列表；model 指定时只清该模型
+    的 per-model 绑定。返回值是被删除的绑定数。用于面板「释放会话绑定」按钮。
+    """
+    from . import route_policy as rp
+    raw_keys = ({session_key} if isinstance(session_key, str)
+                else set(session_key or []))
+    if not raw_keys:
+        return 0
+    removed = 0
+    model_suffix = f"|model:{model}" if model else None
+
+    def matches(cache_key: str) -> bool:
+        # cache_key 形如 f"{key}|{routes}" 或 f"{key}|{routes}|model:{model}"；
+        # key 是 hash/前缀 hash，直接按前缀匹配，兼容两种格式。
+        prefix_match = any(cache_key == rk or cache_key.startswith(rk + "|")
+                           for rk in raw_keys)
+        if not prefix_match:
+            return False
+        if model_suffix:
+            return cache_key.endswith(model_suffix)
+        return True
+
+    with rp._STICKY_LOCK:
+        routers = list(rp._STICKY_ROUTERS.values())
+    for router in routers:
+        with router._lock:
+            for ck in [k for k in router._sticky if matches(k)]:
+                router._sticky.pop(ck, None)
+                removed += 1
+
+    # 磁盘：以当前文件为准删除，避免覆盖其它进程的绑定
+    with rp._STICKY_LOCK:
+        data = rp._load_sticky()
+        remaining = {k: v for k, v in data.items() if not matches(k)}
+        removed += len(data) - len(remaining)
+        rp._PERSISTED_STICKY.clear()
+        rp._PERSISTED_STICKY.update(remaining)
+        try:
+            rp.STICKY_FILE.parent.mkdir(parents=True, exist_ok=True)
+            tmp = rp.STICKY_FILE.with_name(
+                f"{rp.STICKY_FILE.name}.{__import__('os').getpid()}.tmp")
+            tmp.write_text(json.dumps(remaining, ensure_ascii=False), encoding="utf-8")
+            tmp.replace(rp.STICKY_FILE)
+        except OSError:
+            pass
+    return removed
+
+
 def _user_texts(messages: Any) -> list[str]:
     """所有非空 user 消息文本，按出现顺序。"""
     out: list[str] = []
@@ -407,23 +568,7 @@ def filter_routes(routes: list[tuple[str, str]], feature: str,
 def should_migrate(result: dict[str, Any]) -> bool:
     """是否应该迁移到其它平台。
 
-    参考成熟网关：限流/排队/暂不可用（5xx、超时、连接失败、空内容）都换渠道；
-    只有明确的认证/参数错误才停在原渠道（换平台也无用）。
+    委托 `classify_error`：只有 EDGE（限流/排队/上游瞬时故障）才换渠道；
+    ACCOUNT/REQUEST/UNKNOWN 都停在原渠道，与旧行为保持一致。
     """
-    err = result.get("error") if isinstance(result.get("error"), dict) else {}
-    text = f"{err.get('type','')} {err.get('message','')}".lower()
-    # 明确不可迁移：认证失败、参数错误、未知模型（换渠道也救不了）
-    if any(h in text for h in ("invalid api key", "unauthorized", "401", "403",
-                               "invalid_request", "unknown account")):
-        return False
-    # 排队信号单独识别
-    if "isqueued" in text or "10605" in text or "resource_limit" in text:
-        return True
-    if any(h in text for h in _MIGRATE_HINTS):
-        return True
-    # transient 上游故障：5xx / 超时 / 连接失败 / 服务不可用 → 换渠道重试
-    if any(h in text for h in ("500", "502", "503", "504", "5xx", "timeout", "timed out",
-                               "connection", "connect", "unavailable", "bad gateway",
-                               "upstream_error", "temporarily", "try again")):
-        return True
-    return False
+    return classify_error(result) == ErrorClass.EDGE

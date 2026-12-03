@@ -103,7 +103,9 @@ class StickyRouter:
         # 加载本路由池的持久化条目（cache_key 含 routes，天然隔离）
         prefix = f"|{self.routes}"
         for key, val in _PERSISTED_STICKY.items():
-            if key.endswith(prefix) and val[0] in {r[0] for r in self.routes}:
+            # legacy 键以 |{routes} 结尾；per-model 键还有 |model:xxx 后缀
+            base = key.split("|model:", 1)[0]
+            if base.endswith(prefix) and val[0] in {r[0] for r in self.routes}:
                 self._sticky[key] = ((val[0], val[1]), time.monotonic())
         self._dirty = False
 
@@ -124,13 +126,22 @@ class StickyRouter:
         usable = [r for r in self.routes if r[0] in logged]
         return usable or list(self.routes)
 
-    def pick(self, session_key: str, logged: set[str] | None = None) -> tuple[str, str]:
+    @staticmethod
+    def _cache_keys(session_key: str | Iterable[str], routes: tuple, model: str | None) -> list[str]:
+        """model 指定时优先用专属键（同会话不同模型可分开粘性），同时带 Legacy 键保平台级粘性。"""
+        keys = session_key if isinstance(session_key, (list, tuple)) else [session_key]
+        if model:
+            return [f"{k}|{routes}|model:{model}" for k in keys] + \
+                   [f"{k}|{routes}" for k in keys]
+        return [f"{k}|{routes}" for k in keys]
+
+    def pick(self, session_key: str | Iterable[str], logged: set[str] | None = None,
+             model: str | None = None) -> tuple[str, str]:
         candidates = self._candidates(logged)
         if not candidates:
             return "", ""
         # 多候选键：最具体的历史渠道优先，再退回哈希选新渠道。
-        keys = session_key if isinstance(session_key, (list, tuple)) else [session_key]
-        cache_keys = [f"{k}|{self.routes}" for k in keys]
+        cache_keys = self._cache_keys(session_key, self.routes, model)
         with self._lock:
             self._evict_if_needed()
             for ck in cache_keys:
@@ -146,13 +157,13 @@ class StickyRouter:
             self._dirty = True
             return chosen
 
-    def advance(self, session_key: str, logged: set[str] | None = None) -> tuple[str, str]:
+    def advance(self, session_key: str | Iterable[str], logged: set[str] | None = None,
+                model: str | None = None) -> tuple[str, str]:
         """当前渠道失败时切到下一个，并记住，后续同会话保持稳定。"""
         candidates = self._candidates(logged)
         if not candidates:
             return "", ""
-        keys = session_key if isinstance(session_key, (list, tuple)) else [session_key]
-        cache_keys = [f"{k}|{self.routes}" for k in keys]
+        cache_keys = self._cache_keys(session_key, self.routes, model)
         with self._lock:
             self._evict_if_needed()
             entry = None
@@ -174,3 +185,27 @@ class StickyRouter:
                 self._sticky[ck] = (nxt, time.monotonic())  # 所有别名键统一迁移
             self._dirty = True
             return nxt
+
+    def release(self, session_key: str | Iterable[str], model: str | None = None) -> int:
+        """清除该会话的绑定（model 指定时只清该模型专属键），立即写盘。"""
+        keys = session_key if isinstance(session_key, (list, tuple)) else [session_key]
+        if model:
+            targets = [f"{k}|{self.routes}|model:{model}" for k in keys]
+            exact = set(targets)
+        else:
+            exact = None
+            prefix = tuple(f"{k}|{self.routes}" for k in keys)
+        removed = 0
+        with self._lock:
+            if exact is not None:
+                for ck in exact:
+                    if self._sticky.pop(ck, None) is not None:
+                        removed += 1
+            else:
+                for ck in [k for k in self._sticky
+                           if any(k == p or k.startswith(p + "|") for p in prefix)]:
+                    self._sticky.pop(ck, None)
+                    removed += 1
+        if removed:
+            _save_sticky()
+        return removed

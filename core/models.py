@@ -10,7 +10,25 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from typing import Any
+
+
+def money(value: Any) -> float:
+    """积分/金额统一量化到 2 位小数，消除 float 累加尾数（如 1654.65000133）。
+
+    Decimal 只在函数内部使用，对外始终是 float，兼容现有 JSON 与 dataclass。
+    非法值/None 归零，不让坏数据把面板统计打崩。
+    """
+    if value is None or value == "":
+        return 0.0
+    try:
+        d = Decimal(str(value))
+        if not d.is_finite():  # NaN / Infinity 会污染后续累加，视为非法值归零
+            return 0.0
+        return float(d.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+    except (InvalidOperation, ValueError, TypeError):
+        return 0.0
 
 
 @dataclass

@@ -45,6 +45,108 @@ def now_ms() -> int:
     return int(time.time() * 1000)
 
 
+# --- 内容救援记忆（默认关闭）：记住哪些请求形状需要丢弃 system -----------------
+_STRIP_MEMORY: dict[str, tuple[str, float]] = {}  # shape_hash -> ("ok"|"fail", last_access)
+_STRIP_MEMORY_LOCK = threading.Lock()
+_STRIP_MEMORY_TTL = 6 * 3600
+_STRIP_MEMORY_MAX = 2000
+
+
+def _strip_shape_key(body: dict, model: str, realm: str = "anthropic",
+                     prompt_mode: str = "plain") -> str:
+    """对请求形状做 canonical hash：纳入 system/工具定义/模型/模式，不含 user 正文。
+
+    只记录形状，不持久化任何内容；user 可变不影响复用「这个形状需要 strip」的结论。
+    """
+    # system 在 build_upstream_body 后已被翻译成 messages[0]（role=system），
+    # body 本身不再有 system 键；必须从 messages 里取，否则不同 system 会撞 hash。
+    system_parts: list[str] = []
+    raw_system = body.get("system")
+    if isinstance(raw_system, str) and raw_system:
+        system_parts.append(raw_system)
+    elif isinstance(raw_system, list):
+        system_parts.extend(json.dumps(m, ensure_ascii=False, sort_keys=True, default=str)
+                            for m in raw_system if isinstance(m, dict))
+    for m in body.get("messages") or []:
+        if isinstance(m, dict) and m.get("role") == "system":
+            c = m.get("content")
+            system_parts.append(c if isinstance(c, str)
+                                else json.dumps(c, ensure_ascii=False, sort_keys=True, default=str))
+    system = sorted(system_parts)
+    tools = body.get("tools") or []
+    tools = sorted((json.dumps(t, ensure_ascii=False, sort_keys=True, default=str)
+                    for t in tools if isinstance(t, dict)))
+    shape = {"realm": realm, "model": model, "prompt_mode": prompt_mode,
+             "system": system, "tools": tools}
+    canonical = json.dumps(shape, ensure_ascii=False, sort_keys=True, default=str)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _strip_memory_get(key: str) -> str | None:
+    with _STRIP_MEMORY_LOCK:
+        entry = _STRIP_MEMORY.get(key)
+        if not entry:
+            return None
+        state, last = entry
+        if time.time() - last > _STRIP_MEMORY_TTL:
+            _STRIP_MEMORY.pop(key, None)
+            return None
+        _STRIP_MEMORY[key] = (state, time.time())
+        return state
+
+
+def _strip_memory_put(key: str, state: str) -> None:
+    with _STRIP_MEMORY_LOCK:
+        now = time.time()
+        # 惰性淘汰：过期 + 超限 LRU
+        expired = [k for k, (_, t) in _STRIP_MEMORY.items() if now - t > _STRIP_MEMORY_TTL]
+        for k in expired:
+            _STRIP_MEMORY.pop(k, None)
+        if len(_STRIP_MEMORY) >= _STRIP_MEMORY_MAX:
+            oldest = sorted(_STRIP_MEMORY.items(), key=lambda kv: kv[1][1])[:len(_STRIP_MEMORY) - _STRIP_MEMORY_MAX + 1]
+            for k, _ in oldest:
+                _STRIP_MEMORY.pop(k, None)
+        _STRIP_MEMORY[key] = (state, now)
+
+
+# --- 原始 usage 帧捕获（默认关闭，观察后再决定是否主动避让）-----------------
+_QUOTA_CAPTURE_LOCK = threading.Lock()
+_QUOTA_CAPTURE_MAX_BYTES = 5 * 1024 * 1024
+
+
+def quota_capture_enabled(cfg: dict[str, Any] | None = None) -> bool:
+    cfg = cfg if cfg is not None else _load_cfg()
+    return bool(cfg.get("quotaCapture", False))
+
+
+def _quota_capture(usage: dict[str, Any], model: str, account: str, *,
+                   endpoint: str = "", stream: bool = False,
+                   cfg: dict[str, Any] | None = None) -> None:
+    """把原始 usage 原样 JSONL 追加（不猜字段名、不改键值）。
+
+    配置开关默认关闭；非 dict usage 静默跳过；写入失败不影响主流程。
+    体积用 5MB×2 轮转限制，避免长期开启把磁盘写满。
+    """
+    if not isinstance(usage, dict) or not quota_capture_enabled(cfg):
+        return
+    cfg = cfg if cfg is not None else _load_cfg()
+    path = Path(str(cfg.get("quotaCapturePath") or (POOL_DIR / "quota-usage-capture.jsonl")))
+    rec = {"ts": now_ms(), "model": model, "account": account,
+           "endpoint": endpoint, "stream": bool(stream), "usage": usage}
+    try:
+        with _QUOTA_CAPTURE_LOCK:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            if path.exists() and path.stat().st_size >= _QUOTA_CAPTURE_MAX_BYTES:
+                bak = path.with_suffix(".jsonl.1")
+                if bak.exists():
+                    bak.unlink()
+                path.replace(bak)
+            with path.open("a", encoding="utf-8") as f:
+                f.write(json.dumps(rec, ensure_ascii=False, default=str) + "\n")
+    except OSError:
+        pass
+
+
 def safe_error(text: Any, limit: int = 200) -> str:
     """错误报文脱敏（统一实现见 core.redact）。"""
     from .redact import safe_error as _safe
@@ -1007,6 +1109,7 @@ def chat_sync(model: str, payload: dict[str, Any],
         for chunk in sse_events(res if isinstance(res, str) else ""):
             if isinstance(chunk.get("usage"), dict):
                 u = chunk["usage"]
+                _quota_capture(u, real, POOL.label(cred), endpoint="openai", stream=True, cfg=cfg)
                 for src, dst in (("prompt_tokens", "prompt"), ("completion_tokens", "completion"),
                                  ("prompt_cache_hit_tokens", "cached"), ("credit", "credit")):
                     if isinstance(u.get(src), (int, float)):
@@ -1105,16 +1208,45 @@ def handle_messages(req: dict[str, Any], preferred: str | None = None
             reset = parse_rate_limit_reset(last_message)
             until = reset[0] if reset else now_ms() + int(cfg.get("rateLimitCooldownMs") or 60000)
             MODEL_COOLDOWNS.mark(cred.uin or cred.uid, model, until)
-        if cfg.get("stripSystemOnReject") and status == 400 and "11128" in last_message:
+        # 内容救援记忆（默认关闭）：同形状请求若已确认必须 strip，直接发无 system 的 body
+        mem_enabled = bool(cfg.get("contentRescueMemory", False))
+        shape_key = _strip_shape_key(body, model) if mem_enabled else ""
+        mem_state = _strip_memory_get(shape_key) if shape_key else None
+        mem_hit_sent = False  # 记忆命中已发过一次 strip 请求，不能再重复发
+        if mem_enabled and mem_state == "ok":
+            no_sys = {**body, "messages": [m for m in body["messages"] if m.get("role") != "system"]}
+            _log(f"   {model} 命中内容救援记忆，直接丢弃 system")
+            status, res = forward_chat(cfg, cred, POOL.token_for(cred), no_sys)
+            last_status, last_message = status, res if isinstance(res, str) else ""
+            mem_hit_sent = True
+            if status == 200:
+                MODEL_COOLDOWNS.clear(cred.uin or cred.uid, model)
+                meta.update(used_model=model, started=started)
+                return _serve_success(res, model, req, wants_stream, meta)
+            # 记忆已失效（strip 后仍被拒）：写回 fail，后续同形状不再走记忆
+            if status == 400 and "11128" in last_message:
+                _strip_memory_put(shape_key, "fail")
+
+        if mem_enabled and mem_state == "fail" and cfg.get("contentRescueSkipOnFail", False):
+            _log(f"   {model} 内容救援记忆=失败，跳过 strip 重试")
+            return client_status(400), {"type": "error", "error": {"type": "api_error",
+                        "message": safe_error(last_message) or "上游内容校验失败"}}, False, meta
+
+        if (not mem_hit_sent and cfg.get("stripSystemOnReject")
+                and status == 400 and "11128" in last_message):
             no_sys = {**body, "messages": [m for m in body["messages"] if m.get("role") != "system"]}
             _log(f"   {model} 命中渠道校验(11128)，丢弃 system 重试")
             status, res = forward_chat(cfg, cred, POOL.token_for(cred), no_sys)
             last_status = status
             last_message = res if isinstance(res, str) else ""
             if status == 200:
+                if shape_key:
+                    _strip_memory_put(shape_key, "ok")
                 MODEL_COOLDOWNS.clear(cred.uin or cred.uid, model)
                 meta.update(used_model=model, started=started)
                 return _serve_success(res, model, req, wants_stream, meta)
+            if shape_key:
+                _strip_memory_put(shape_key, "fail")
 
         if token_expired and status == 401:
             # 登录态失效且刷新失败：标记该账号冷却，改用其它账号重试，避免 sticky
@@ -1208,12 +1340,17 @@ def handle_messages(req: dict[str, Any], preferred: str | None = None
 
         if not cfg.get("modelFallback") or status not in FALLBACK_STATUSES:
             _log(f"   {model} 失败 HTTP {status}，放弃")
-            return client_status(status), {"type": "error", "error": {"type": "api_error",
-                        "message": safe_error(last_message) or f"上游 HTTP {status}"}}, False, meta
+            from .auto_route import classify_error
+            err = {"type": "api_error", "message": safe_error(last_message) or f"上游 HTTP {status}"}
+            err["class"] = classify_error({"error": err}, status=status)
+            return client_status(status), {"type": "error", "error": err}, False, meta
         _log(f"   {model} 不可用（HTTP {status}），尝试下一个模型")
 
-    return client_status(last_status), {"type": "error", "error": {"type": "api_error",
-                "message": f"所有候选模型均不可用，最后一个错误：{safe_error(last_message) or '未知'}"}}, False, meta
+    from .auto_route import classify_error
+    err = {"type": "api_error",
+           "message": f"所有候选模型均不可用，最后一个错误：{safe_error(last_message) or '未知'}"}
+    err["class"] = classify_error({"error": err}, status=last_status)
+    return client_status(last_status), {"type": "error", "error": err}, False, meta
 
 
 def _serve_success(upstream: Any, model: str, req: dict[str, Any], wants_stream: bool,
@@ -1241,6 +1378,8 @@ def _serve_success(upstream: Any, model: str, req: dict[str, Any], wants_stream:
             for data in sse_events(_read_all(upstream)):
                 if isinstance(data.get("usage"), dict):
                     u = data["usage"]
+                    _quota_capture(u, model, str(meta.get("account") or ""),
+                                   endpoint="anthropic", stream=wants_stream)
                     for src, dst in (("prompt_tokens", "prompt"), ("completion_tokens", "completion"),
                                      ("prompt_cache_hit_tokens", "cached"), ("credit", "credit")):
                         if isinstance(u.get(src), (int, float)):

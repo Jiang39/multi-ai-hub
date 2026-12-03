@@ -165,5 +165,54 @@ class AccountCooldownVisibleTests(unittest.TestCase):
         self.assertEqual(by_acct["330138653144"]["reason"], "model")
 
 
+class MoneyPrecisionTests(unittest.TestCase):
+    """金额统一量化到 2 位小数，消除 float 累加尾数。"""
+
+    def test_money_quantizes_and_handles_invalid(self):
+        from core.models import money
+        # money 是「累加终点」量化，输入 float 尾数在出口被清掉
+        self.assertEqual(money(0.1 + 0.2), 0.3)
+        self.assertEqual(money("1654.65000133"), 1654.65)
+        self.assertEqual(money(None), 0.0)
+        self.assertEqual(money(""), 0.0)
+        self.assertEqual(money("bad"), 0.0)
+        self.assertEqual(money(float("nan")), 0.0)  # NaN 不能污染累加
+        self.assertEqual(money("NaN"), 0.0)
+        self.assertEqual(money(float("inf")), 0.0)
+        self.assertEqual(money(1.005), 1.01)  # ROUND_HALF_UP
+
+    def test_signin_gains_no_float_tail(self):
+        from decimal import Decimal
+        from core.models import money
+        # 模拟 signin_gains 内多账号 0.1 + 0.2 的累加口径
+        acc = Decimal(0)
+        for v in ("0.1", "0.2"):
+            acc += Decimal(v)
+        self.assertEqual(money(acc), 0.3)
+
+    def test_usage_merge_no_float_tail(self):
+        from decimal import Decimal
+        from core.models import money
+        merged = Decimal(0)
+        for v in (0.1, 0.2, 1654.35000133):
+            merged += Decimal(str(v))
+        self.assertEqual(money(merged), 1654.65)
+
+    def test_xhx_by_day_precision(self):
+        """xiaohuanxiong_usage 按日汇总不得留下浮点尾数。"""
+        import core.protocols as protocols
+        fake_rows = [
+            {"points": -0.1, "created_at": datetime.now(timezone(timedelta(hours=8))).strftime("%Y-%m-%d 10:00:00")},
+            {"points": -0.2, "created_at": datetime.now(timezone(timedelta(hours=8))).strftime("%Y-%m-%d 11:00:00")},
+        ]
+        with patch.object(protocols.pm, "xhx_session", return_value={"token": "t"}), \
+             patch.object(protocols, "_request", return_value=(200, json.dumps({"data": {"items": fake_rows}}))), \
+             patch.dict(protocols._XHX_USAGE_CACHE, {"at": 0, "data": None}):
+            out = protocols.xiaohuanxiong_usage()
+        self.assertTrue(out["ok"])
+        day = datetime.now(timezone(timedelta(hours=8))).strftime("%Y-%m-%d")
+        self.assertEqual(out["by_day"][day], 0.3)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -14,6 +14,7 @@ import re
 import sys
 import time
 import uuid
+from decimal import Decimal
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -25,6 +26,10 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 import probe_models as pm  # noqa: E402
 import probe_chat as pc  # noqa: E402
+try:
+    from .models import money  # noqa: E402
+except ImportError:  # 被当顶层模块直接 import 时（无包上下文）
+    from models import money  # noqa: E402
 
 TZ_CN = timezone(timedelta(hours=8))
 
@@ -38,7 +43,7 @@ def _min_max_tokens() -> int:
         return 0
 
 # 各平台在用户账号上验证过的、符合其精确标准的模型（展示名 → 上游调用名）。
-# 用户标准：DS=V4.1-Flash(1017 优先)、GLM=5.3、Kimi=3.1pro(无则 K3)。
+# 用户标准：DS=V4.1-Flash(1017 优先)、GLM=5.3（WorkBuddy 已升 5.4）、Kimi=3.1pro(无则 K3)。
 VERIFIED_MODELS: dict[str, dict[str, str]] = {
     "qwenwork": {
         "deepseek-flash": "deepseek-flash", "glm-5.3": "glm-5.3", "kimi-k3.1-pro": "kimi-k3.1-pro",
@@ -359,7 +364,7 @@ def _openai_response(model: str, text: str, usage: dict[str, Any]) -> dict[str, 
     for key in ("credit", "credits", "cost", "points"):
         v = usage.get(key)
         if isinstance(v, (int, float)):
-            out_usage["credit"] = float(v)
+            out_usage["credit"] = money(v)
             break
     return {
         "id": f"chatcmpl-{uuid.uuid4().hex[:12]}", "object": "chat.completion",
@@ -591,15 +596,15 @@ def xiaohuanxiong_usage() -> dict[str, Any]:
         d = _json(txt)
         data = d.get("data") if isinstance(d.get("data"), dict) else {}
         rows = data.get("items") or []
-        by_day: dict[str, float] = {}
+        by_day: dict[str, Decimal] = {}
         for r in rows:
             if not isinstance(r, dict):
                 continue
-            pts = float(r.get("points") or 0)
+            pts = Decimal(str(r.get("points") or 0))
             day = str(r.get("created_at") or "")[:10]
             if pts < 0 and len(day) == 10:
-                by_day[day] = by_day.get(day, 0.0) + abs(pts)
-        result = {"ok": True, "by_day": {k: round(v, 2) for k, v in sorted(by_day.items())}}
+                by_day[day] = by_day.get(day, Decimal(0)) + abs(pts)
+        result = {"ok": True, "by_day": {k: money(v) for k, v in sorted(by_day.items())}}
         _XHX_USAGE_CACHE.update({"at": now, "data": result})
         return result
     except Exception as e:

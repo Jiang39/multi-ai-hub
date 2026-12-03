@@ -58,6 +58,20 @@ WorkBuddy 网关池与签到快照，并在面板中显示。它按 uid 去重�
 > 用 `python hub.py selftest --offline` 可跳过联网部分，完全无副作用。各检查项只验证
 > 链路可用性，不校验账号数量（不同用户机器上的账号数本来就不同）。
 
+## 可选能力开关（均默认关闭/维持现状）
+
+在 `config/workbuddy-gateway.json` 里按需开启：
+
+- `quotaCapture: true`：把上游原始 usage 帧原样追加到 `runtime/quota-usage-capture.jsonl`
+  （5MB×2 轮转），用于观察上游是否返回配额字段；仅采集，不参与选路。
+- `contentRescueMemory: true`：对「命中 11128 需丢弃 system」的请求形状记忆 6 小时，
+  同形状后续请求直接去掉 system，省一次失败的往返；配合 `contentRescueSkipOnFail: true`
+  可在记忆判定失败时跳过重试。
+
+`config/auto-route.json` 的 `sessionSaltPersist`（默认 true）让会话哈希跨网关重启保持稳定；
+面板「路由观测」里可输入会话键主动释放 sticky 绑定。签到脚本 21:00 后对当日未签且只尝试
+过一次的账号幂等补跑一次；手动签到的真实结果由面板轮询 `/api/checkin/status` 显示。
+
 ## 客户端接入
 
 把 Claude Desktop / cc-switch 的 `ANTHROPIC_BASE_URL` 指向：
@@ -78,7 +92,7 @@ http://127.0.0.1:8899
 
 ## 支持的模型（以实测为准）
 
-遵循统一的模型标准：DeepSeek 仅 V4.1-Flash（1017 优先）、GLM 仅 5.3、Kimi 3.1 Pro（无则 K3）。
+遵循统一的模型标准：DeepSeek 仅 V4.1-Flash（1017 优先）、GLM 5.3（WorkBuddy 反代已升级到 5.4）、Kimi 3.1 Pro（无则 K3）。
 
 | 平台 | DeepSeek | GLM | Kimi |
 |---|---|---|---|

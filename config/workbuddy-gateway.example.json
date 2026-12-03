@@ -7,10 +7,10 @@
       "claude-sonnet": "deepseek-v4.1-flash",
       "claude-opus": "deepseek-v4-pro",
       "claude-haiku": "deepseek-v4-flash",
-      "claude-fable": "glm-5.3-flash",
+      "claude-fable": "glm-5.4",
       "claude-mythos": "kimi-k3-1",
       "claude-opus-1": "kimi-k3.1-pro",
-      "claude-sonnet-1": "glm-5.3",
+      "claude-sonnet-1": "glm-5.4",
       "claude-haiku-1": "deepseek-v4-flash",
       "claude-fable-1": "deepseek-v4.1-flash",
       "claude-mythos-1": "kimi-k3-1",
@@ -19,7 +19,7 @@
     "fallbackOrder": [
       "deepseek-v4.1-flash",
       "deepseek-v4-pro",
-      "glm-5.3-flash"
+      "glm-5.4"
     ],
     "curated": [
       {
@@ -51,9 +51,9 @@
         "oneM": true
       },
       {
-        "id": "glm-5.3-flash",
-        "real": "glm-5.3-flash",
-        "label": "GLM 5.3 Flash",
+        "id": "glm-5.4",
+        "real": "glm-5.4",
+        "label": "GLM 5.4",
         "tier": "fable",
         "oneM": true
       },
@@ -95,5 +95,8 @@
   "stickyRouting": true,
   "retryOnRateLimit": true,
   "rateLimitCooldownMs": 60000,
-  "authFailureCooldownMs": 300000
+  "authFailureCooldownMs": 300000,
+  "quotaCapture": false,
+  "contentRescueMemory": false,
+  "contentRescueSkipOnFail": false
 }
