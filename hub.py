@@ -728,6 +728,7 @@ PAGE = r"""<!DOCTYPE html>
 <header>
   <h1>多平台积分中心</h1>
   <div class="meta" id="meta">加载中…</div>
+  <button id="checkin-btn" onclick="manualCheckin()" style="background:#059669;margin-right:8px">✓ 手动签到</button>
   <button id="login-btn" onclick="loginStart()">＋ 登录新号</button>
 </header>
 <div id="login-modal" class="modal-mask" style="display:none">
@@ -883,6 +884,26 @@ function renderModelStatus(d) {
 }
 function renderAll() {
   if (CACHE.overview) renderCredits(CACHE.overview);
+}
+// 手动签到：调用真实签到脚本（全账号、幂等），后台执行不阻塞
+async function manualCheckin() {
+  const btn = document.getElementById('checkin-btn');
+  const old = btn.textContent;
+  btn.disabled = true; btn.textContent = '签到中…';
+  try {
+    const d = await (await fetch('/api/checkin', {method:'POST'})).json();
+    if (d.ok) {
+      btn.textContent = '已触发 ✓';
+      document.getElementById('meta').textContent = d.message + ' · 稍后刷新查看入账';
+    } else {
+      btn.textContent = old;
+      document.getElementById('meta').textContent = '签到触发失败：' + (d.error || '未知错误');
+    }
+  } catch(e) {
+    btn.textContent = old;
+    document.getElementById('meta').textContent = '签到请求失败：' + e;
+  }
+  setTimeout(() => { btn.disabled = false; btn.textContent = old; }, 5000);
 }
 // --- 设备授权登录：不退出桌面客户端，扫码/验证码新增账号 ---
 let loginState = '', loginTimer = null;
@@ -1172,6 +1193,22 @@ class PanelHandler(LocalOnlyMixin, BaseHTTPRequestHandler):
                 return
             from core import device_pool
             self._json(device_pool.install(data, str(data.get("label") or "")))
+        elif path == "/api/checkin":
+            # 真签到：调用 signin.py（全账号、幂等），不是 HubService.checkin 的只读状态。
+            # 后台线程执行，避免签到脚本的长网络等待阻塞面板响应。
+            import subprocess
+            import threading
+            script = ROOT / "signin" / "signin.py"
+            def _run_checkin():
+                try:
+                    subprocess.run([sys.executable, str(script), "silent"],
+                                   cwd=str(ROOT), timeout=600,
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                   check=False)
+                except Exception:
+                    pass
+            threading.Thread(target=_run_checkin, daemon=True, name="manual-checkin").start()
+            self._json({"ok": True, "message": "签到已开始，结果请稍后查看签到日志"})
         else:
             self._json({"error": "not found"}, 404)
 
