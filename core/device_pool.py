@@ -6,6 +6,9 @@ from __future__ import annotations
 
 import json
 import re
+import subprocess
+import sys
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -122,4 +125,21 @@ def install(result: dict[str, Any], label: str = "") -> dict[str, Any]:
         wn.POOL._scan(force=True)
     except Exception:
         pass
-    return {"uid": uid, "short": short, "name": name, "pool": pool_file.name}
+
+    # 立即签到一次：新号不用等到定时任务。后台线程执行，不阻塞面板响应；
+    # 签到脚本幂等，已签会返回 ALREADY，重复调用不会重复领积分。
+    threading.Thread(target=_checkin_async, args=(name,), daemon=True,
+                     name=f"checkin-{short}").start()
+    return {"uid": uid, "short": short, "name": name, "pool": pool_file.name,
+            "checkin": "started"}
+
+
+def _checkin_async(name: str) -> None:
+    """后台单账号签到；结果由 signin.py 自己写日志和快照。"""
+    try:
+        script = SIGNIN_DIR / "signin.py"
+        subprocess.run([sys.executable, str(script), "silent", "--account", name],
+                       cwd=str(ROOT), timeout=300, stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL, check=False)
+    except Exception:
+        pass

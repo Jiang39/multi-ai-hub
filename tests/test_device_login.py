@@ -82,6 +82,8 @@ class DevicePoolNameTests(unittest.TestCase):
                 cfg = json.loads((root / "config" / "workbuddy-gateway.json").read_text(encoding="utf-8"))
                 self.assertIn("runtime/pool/pool-new-uid-.info",
                               cfg["accounts"]["extraFiles"])
+                # 登录完成后应立即触发单账号签到
+                self.assertEqual(out.get("checkin"), "started")
             finally:
                 dp.REGISTRY, dp.POOL_DIR, dp.SIGNIN_DIR, dp.HEALTH_FILE, dp.ROOT = saved
 
