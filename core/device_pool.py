@@ -35,6 +35,16 @@ def install(result: dict[str, Any], label: str = "") -> dict[str, Any]:
     # uin 必须留住，否则重登后限流状态会按空 uin 记，面板与网关对不上。
     old = read_json(pool_file, {}) if pool_file.exists() else {}
     account = dict(old.get("account") or {})
+    # 已有账号（重登）保留快照里的备注名（主号/三号…），不用微信昵称覆盖，
+    # 否则同一个 uid 在网关日志里显示「星期五」、面板里显示「主号」。
+    old_name = ""
+    reg = read_json(REGISTRY, {"version": 1, "accounts": []})
+    for a in (reg.get("accounts") or []):
+        if str(a.get("uid")) == uid:
+            old_name = str(a.get("name") or "")
+            break
+    if old_name and isinstance(account.get("nickname"), str):
+        account["nickname"] = old_name
     if not account.get("uin"):
         for bak in sorted(POOL_DIR.glob(f"pool-{short}.info.bak*")):
             b = read_json(bak, {})
@@ -57,7 +67,6 @@ def install(result: dict[str, Any], label: str = "") -> dict[str, Any]:
     write_json(pool_file, payload, backup=True)
 
     # 签到快照：新增或更新同名条目（不动其它账号）
-    reg = read_json(REGISTRY, {"version": 1, "accounts": []})
     accounts = reg.setdefault("accounts", [])
     name = label or result.get("nickname") or f"wb-{short}"
     cred_name = f"acct-{uuid.uuid4().hex}.info"
