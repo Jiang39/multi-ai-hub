@@ -713,6 +713,13 @@ PAGE = r"""<!DOCTYPE html>
   .err { color:var(--hot); font-size:12px; }
   .dim { color:var(--subtle); font-size:12px; }
   .empty { padding:24px 14px; text-align:center; color:var(--subtle); font-size:12px; }
+  header button { padding:7px 14px; border-radius:7px; border:1px solid var(--border); background:var(--brand); color:#fff; cursor:pointer; font-size:12px; }
+  header button:disabled { opacity:.5; cursor:default; }
+  .modal-mask { position:fixed; inset:0; background:rgba(15,23,42,.45); display:flex; align-items:center; justify-content:center; z-index:100; }
+  .modal { background:#fff; border-radius:12px; padding:20px; width:min(460px,92vw); box-shadow:0 20px 60px rgba(0,0,0,.2); }
+  .modal-x { cursor:pointer; font-size:18px; color:var(--muted); }
+  .modal button { padding:10px 18px; border-radius:8px; border:0; background:var(--brand); color:#fff; cursor:pointer; font-size:13px; }
+  .modal button:disabled { opacity:.5; cursor:default; }
   @media (max-width:1100px){ .layout{grid-template-columns:1fr} .kpis,.accounts{grid-template-columns:repeat(2,1fr)} }
 </style>
 </head>
@@ -721,7 +728,17 @@ PAGE = r"""<!DOCTYPE html>
 <header>
   <h1>多平台积分中心</h1>
   <div class="meta" id="meta">加载中…</div>
+  <button id="login-btn" onclick="loginStart()">＋ 登录新号</button>
 </header>
+<div id="login-modal" class="modal-mask" style="display:none">
+  <div class="modal">
+    <div class="panel-head"><span class="panel-title">登录新号（不影响已登录账号）</span>
+      <span class="modal-x" onclick="closeLogin()">×</span></div>
+    <div class="panel-note" style="margin:12px 0">点击下方按钮打开官方登录页，用微信扫码或手机号验证码完成登录；本页会自动检测结果并加入账号池。</div>
+    <button id="login-open" onclick="openLoginUrl()" disabled>正在获取登录链接…</button>
+    <div id="login-status" class="panel-note" style="margin-top:14px">准备中…</div>
+  </div>
+</div>
 <div class="layout">
   <div class="col">
     <div class="kpis" id="kpis"></div>
@@ -864,6 +881,51 @@ function renderModelStatus(d) {
 }
 function renderAll() {
   if (CACHE.overview) renderCredits(CACHE.overview);
+}
+// --- 设备授权登录：不退出桌面客户端，扫码/验证码新增账号 ---
+let loginState = '', loginTimer = null;
+async function loginStart() {
+  document.getElementById('login-modal').style.display = 'flex';
+  const btn = document.getElementById('login-open');
+  const st = document.getElementById('login-status');
+  btn.disabled = true; btn.textContent = '正在获取登录链接…'; st.textContent = '正在向 WorkBuddy 申请授权…';
+  try {
+    const d = await (await fetch('/api/login/start',{method:'POST'})).json();
+    if (d.error) { st.textContent = d.error; return; }
+    loginState = d.state;
+    btn.dataset.url = d.url; btn.disabled = false; btn.textContent = '打开官方登录页';
+    st.textContent = '登录链接已就绪。打开后在页面里扫码或输入手机号验证码，完成后本页会自动检测。';
+    if (loginTimer) clearInterval(loginTimer);
+    loginTimer = setInterval(loginPoll, 3000);
+  } catch(e) { st.textContent = '获取登录链接失败：' + e; }
+}
+function openLoginUrl() {
+  const url = document.getElementById('login-open').dataset.url;
+  if (url) window.open(url, '_blank', 'noopener');
+}
+async function loginPoll() {
+  if (!loginState) return;
+  const st = document.getElementById('login-status');
+  try {
+    const d = await (await fetch('/api/login/poll?state=' + encodeURIComponent(loginState))).json();
+    if (d.status === 'pending') { st.textContent = '等待登录完成…（请在打开的页面里扫码或输入验证码）'; return; }
+    if (d.status === 'error') { st.textContent = d.msg || '登录失败'; clearInterval(loginTimer); loginTimer = null; return; }
+    if (d.status === 'ok') {
+      st.textContent = '登录成功，正在加入账号池…';
+      clearInterval(loginTimer); loginTimer = null;
+      const ins = await (await fetch('/api/login/install',{method:'POST',headers:{'content-type':'application/json'},
+        body:JSON.stringify({uid:d.uid, accessToken:d.accessToken, refreshToken:d.refreshToken,
+          expiresIn:d.expiresIn, refreshExpiresIn:d.refreshExpiresIn, nickname:d.nickname})})).json();
+      if (ins.error) { st.textContent = '加入账号池失败：' + ins.error; return; }
+      st.textContent = '已加入账号池：' + (ins.name || ins.short) + '（' + ins.short + '）';
+      load();
+    }
+  } catch(e) { st.textContent = '轮询失败：' + e; }
+}
+function closeLogin() {
+  document.getElementById('login-modal').style.display = 'none';
+  if (loginTimer) { clearInterval(loginTimer); loginTimer = null; }
+  loginState = '';
 }
 function renderPlatformUsage(d) {
   const el = document.getElementById('platform-usage');
@@ -1034,6 +1096,12 @@ class PanelHandler(LocalOnlyMixin, BaseHTTPRequestHandler):
             self._metrics()
         elif path == "/api/aliases":
             self._json(self.svc.get_aliases())
+        elif path == "/api/login/poll":
+            from core import device_login
+            state = urlparse(self.path).query
+            params = parse_qs(state)
+            st = (params.get("state") or [""])[0]
+            self._json(device_login.poll(st) if st else {"status": "error", "msg": "缺少 state"})
         else:
             self._json({"error": "not found"}, 404)
 
@@ -1093,6 +1161,15 @@ class PanelHandler(LocalOnlyMixin, BaseHTTPRequestHandler):
             if data is None:
                 return
             self._json(self.svc.set_alias(str(data.get("key", "")), str(data.get("value", ""))))
+        elif path == "/api/login/start":
+            from core import device_login
+            self._json(device_login.start())
+        elif path == "/api/login/install":
+            data = self._read_body()
+            if data is None:
+                return
+            from core import device_pool
+            self._json(device_pool.install(data, str(data.get("label") or "")))
         else:
             self._json({"error": "not found"}, 404)
 

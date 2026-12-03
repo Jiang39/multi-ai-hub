@@ -1,0 +1,90 @@
+"""把设备授权拿到的令牌落进网关池与签到快照，并立即生效。
+
+只新增/更新目标 uid 自己的文件，不触碰其它账号——这是「不退旧号加新号」的关键。
+"""
+from __future__ import annotations
+
+import json
+import time
+import uuid
+from pathlib import Path
+from typing import Any
+
+from .adapter import ROOT, DATA_DIR, read_json, write_json
+
+POOL_DIR = ROOT / "runtime" / "pool"
+SIGNIN_DIR = ROOT / "signin"
+REGISTRY = SIGNIN_DIR / "accounts" / "accounts.json"
+HEALTH_FILE = DATA_DIR / "health-probe.json"
+
+
+def install(result: dict[str, Any], label: str = "") -> dict[str, Any]:
+    """落池 + 快照 + 清理吊销状态 + 热加载。返回简要报告。"""
+    uid = str(result.get("uid") or "")
+    if not uid or not result.get("accessToken"):
+        return {"error": "令牌响应缺少 uid 或 accessToken"}
+    short = uid[:8]
+    POOL_DIR.mkdir(parents=True, exist_ok=True)
+    pool_file = POOL_DIR / f"pool-{short}.info"
+    now = int(time.time() * 1000)
+    expires = now + int(result.get("expiresIn") or 28 * 86400) * 1000
+    refresh_expires = now + int(result.get("refreshExpiresIn") or 30 * 86400) * 1000
+
+    # 保留已有池文件的 account 段（uin/nickname），只更新认证信息
+    old = read_json(pool_file, {}) if pool_file.exists() else {}
+    account = dict(old.get("account") or {})
+    account["uid"] = uid
+    payload = {
+        "account": account,
+        "auth": {
+            "accessToken": result["accessToken"],
+            "refreshToken": result.get("refreshToken") or "",
+            "expiresAt": expires,
+            "refreshExpiresAt": refresh_expires,
+            "domain": "www.workbuddy.cn",
+        },
+    }
+    write_json(pool_file, payload, backup=True)
+
+    # 签到快照：新增或更新同名条目（不动其它账号）
+    reg = read_json(REGISTRY, {"version": 1, "accounts": []})
+    accounts = reg.setdefault("accounts", [])
+    name = label or result.get("nickname") or f"wb-{short}"
+    cred_name = f"acct-{uuid.uuid4().hex}.info"
+    entry = None
+    for a in accounts:
+        if str(a.get("uid")) == uid:
+            entry = a
+            break
+    if entry is None:
+        entry = {"name": name, "uid": uid, "endpoint": "https://copilot.tencent.com"}
+        accounts.append(entry)
+    else:
+        entry["last_result"] = "ALREADY"
+    entry.setdefault("credential", cred_name)
+    write_json(REGISTRY, reg, backup=True)
+    # 快照凭据文件：signin.py 读明文 auth
+    cred_file = SIGNIN_DIR / "accounts" / str(entry["credential"])
+    write_json(cred_file, {
+        "account": {"uid": uid, "nickname": name},
+        "auth": {
+            "accessToken": result["accessToken"],
+            "refreshToken": result.get("refreshToken") or "",
+            "expiresAt": expires,
+            "refreshExpiresAt": refresh_expires,
+        },
+    }, backup=True)
+
+    # 新号刚登录，清掉吊销状态（旧 uid 条目可能是之前失效时留下的）
+    hp_data = read_json(HEALTH_FILE, {})
+    if isinstance(hp_data, dict) and uid in hp_data:
+        hp_data.pop(uid, None)
+        write_json(HEALTH_FILE, hp_data, backup=True)
+
+    # 热加载：POOL 下一次 pick 会 _scan()；强制刷新以立即生效
+    try:
+        import core.workbuddy_native as wn
+        wn.POOL._scan(force=True)
+    except Exception:
+        pass
+    return {"uid": uid, "short": short, "name": name, "pool": pool_file.name}
