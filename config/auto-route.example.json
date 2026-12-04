@@ -1,7 +1,7 @@
 {
   "enabled": true,
-  "toolCapable": ["workbuddy", "xiaohuanxiong"],
-  "plainCapable": ["workbuddy", "xiaohuanxiong", "traework", "qwenwork"],
+  "toolCapable": ["workbuddy"],
+  "plainCapable": ["workbuddy"],
   "minIntervalMs": 400,
   "sessionSaltPersist": true
 }

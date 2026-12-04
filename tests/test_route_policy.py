@@ -8,7 +8,7 @@ from core.route_policy import get_sticky_router
 
 class StickyRouterTests(unittest.TestCase):
     def test_same_session_sticks(self) -> None:
-        routes = (("workbuddy", "m"), ("traework", "m"), ("qwenwork", "m"))
+        routes = (("workbuddy", "m"), ("workbuddy", "m2"), ("workbuddy", "m4"))
         r = get_sticky_router(routes)
         logged = {p for p, _ in routes}
         first = r.pick("session-A", logged)
@@ -16,15 +16,15 @@ class StickyRouterTests(unittest.TestCase):
             self.assertEqual(r.pick("session-A", logged), first)
 
     def test_different_sessions_spread(self) -> None:
-        routes = (("workbuddy", "m"), ("traework", "m"), ("qwenwork", "m"),
-                  ("xiaohuanxiong", "m"))
+        routes = (("workbuddy", "m"), ("workbuddy", "m2"), ("workbuddy", "m4"),
+                  ("workbuddy", "m3"))
         r = get_sticky_router(routes)
         logged = {p for p, _ in routes}
-        picks = {r.pick(f"session-{i}", logged)[0] for i in range(60)}
+        picks = {r.pick(f"session-{i}", logged) for i in range(60)}
         self.assertGreaterEqual(len(picks), 3, f"渠道分布过窄：{picks}")
 
     def test_advance_remembers(self) -> None:
-        routes = (("workbuddy", "m"), ("traework", "m"), ("qwenwork", "m"))
+        routes = (("workbuddy", "m"), ("workbuddy", "m2"), ("workbuddy", "m4"))
         r = get_sticky_router(routes)
         logged = {p for p, _ in routes}
         first = r.pick("session-B", logged)

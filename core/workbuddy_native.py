@@ -762,7 +762,8 @@ class AnthropicTranslator:
         self.next_index = 0
         self.open_index: int | None = None
         self.open_type: str | None = None
-        self.pending: dict[int, dict[str, Any]] = {}
+        self.pending: dict[Any, dict[str, Any]] = {}
+        self._anon_counter = 0
         self.stop_reason: str | None = None
         self.output_tokens = 0
         self.reported_input: int | None = None
@@ -807,13 +808,23 @@ class AnthropicTranslator:
             e["args"] = ""
 
     def _tool_delta(self, out: list, call: dict[str, Any]) -> None:
-        key = call.get("index") or 0
+        # 优先按上游 index 隔离；无 index 时按 id；都没有则分配匿名序号。
+        # key 带类型标签，避免 JSON false 与 0 在 dict 里撞 key（bool 是 int 子类）。
+        idx = call.get("index")
+        if isinstance(idx, int) and not isinstance(idx, bool):
+            key: Any = ("idx", idx)
+        elif call.get("id"):
+            key = ("id", str(call["id"]))
+        else:
+            key = ("anon", self._anon_counter)
+            self._anon_counter += 1
         e = self.pending.setdefault(key, {"id": None, "name": None, "args": "", "blockIndex": None})
         if call.get("id"):
             e["id"] = call["id"]
         fn = call.get("function") or {}
         if fn.get("name"):
-            e["name"] = (e.get("name") or "") + fn["name"]
+            # 流式里同一 name 会重复发全名，不能拼接（否则 get_weather 变 get_weatherget_weather）
+            e["name"] = fn["name"]
         frag = fn.get("arguments") or ""
         if e["blockIndex"] is None:
             e["args"] += frag

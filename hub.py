@@ -1,16 +1,14 @@
 #!/usr/bin/env python3
-"""多平台统一入口：签到 / 网关 / 面板。
+"""WorkBuddy 统一入口：签到 / 网关 / 面板。
 
 用法：
-    python hub.py status              # 查看六家平台接入状态
-    python hub.py checkin             # 跑所有平台签到，结果写 data/signin.jsonl
-    python hub.py checkin --platform qwenwork
-    python hub.py serve --port 8798   # 本地面板（与 WorkBuddy 8799 区分）
+    python hub.py status              # 查看 WorkBuddy 接入状态
+    python hub.py checkin             # 跑签到，结果写 data/signin.jsonl
+    python hub.py serve --port 8798   # 本地面板
     python hub.py gateway --port 8899 # OpenAI 兼容反代网关 /v1/chat/completions
     python hub.py selftest            # 框架自检（联网冒烟，确认登录态与协议就绪）
 
-设计：只依赖标准库；平台协议在 adapters/ 下逐个补；未实现的平台返回
-UNSUPPORTED / 协议待补，不伪造额度或签到成功。
+设计：只依赖标准库，走 WorkBuddy 原生协议；不伪造额度或签到成功。
 """
 
 from __future__ import annotations
@@ -58,34 +56,13 @@ def workbuddy_model_map() -> dict[str, str]:
     return {str(k): str(v) for k, v in ((cfg.get("models") or {}).get("map") or {}).items()}
 
 
-# 统一模型别名：cc-switch / Claude Desktop 里只显示这些名字，后台自动代理到
-# 任一已登录平台的对应模型（按 alias_routes 顺序尝试，失败/限流自动换平台）。
-# 若客户端显式写 "平台/模型"，仍可按前缀硬绑到指定平台。
+# 统一模型别名：客户端只显示这些名字，后台映射到 WorkBuddy 上游模型。
+# 本项目只保留 WorkBuddy 一条渠道。
 ALIAS_ROUTES: dict[str, tuple[tuple[str, str], ...]] = {
-    "deepseek-v4.1-flash": (
-        ("workbuddy", "deepseek-v4.1-flash"),
-        ("traework", "deepseek-v4.1-flash"),
-        ("xiaohuanxiong", "sn-deepseek-v4-1-flash-1017"),
-        ("qwenwork", "deepseek-flash"),
-    ),
-    # WorkBuddy 已升级到 glm-5.4（上游实测 5.4 可用、5.4-flash 不存在）；
-    # 其它平台没有 5.4，仍用各自 5.3。统一别名保持 glm-5.3 兼容现有客户端配置。
-    "glm-5.3": (
-        ("workbuddy", "glm-5.4"),
-        ("traework", "glm-5.3"),
-        ("xiaohuanxiong", "sn-glm-5-3"),
-        ("qwenwork", "glm-5.3"),
-    ),
-    "kimi-k3.1-pro": (
-        ("workbuddy", "kimi-k3-1"),
-        ("xiaohuanxiong", "sn-kimi-k3-1-pro"),
-        ("qwenwork", "kimi-k3.1-pro"),
-        ("traework", "kimi-k3"),
-    ),
-    # 免费档只在 WorkBuddy 有真实服务；自动路由表为空时回退到 WorkBuddy。
-    "hy4flash-free": (
-        ("workbuddy", "hy4flash-free"),
-    ),
+    "deepseek-v4.1-flash": (("workbuddy", "deepseek-v4.1-flash"),),
+    "glm-5.4": (("workbuddy", "glm-5.4"),),
+    "kimi-k3.1-pro": (("workbuddy", "kimi-k3-1"),),
+    "hy4flash-free": (("workbuddy", "hy4flash-free"),),
 }
 
 # Claude 系别名 → 统一别名（保留现有客户端配置，不改 base_url 就想切自动路由时）
@@ -93,7 +70,7 @@ CLAUDE_TO_ALIAS = {
     # 桌面端 inferenceModels 的 name 必须是一一对应的 claude-* 格式：
     # opus/sonnet/fable 三个名字分别映射到 kimi/glm/ds，供三模型 skill 使用。
     "claude-opus-1":   "kimi-k3.1-pro",
-    "claude-sonnet-1": "glm-5.3",
+    "claude-sonnet-1": "glm-5.4",
     "claude-fable-1":  "deepseek-v4.1-flash",
     "claude-haiku-2":  "hy4flash-free",
     "claude-mythos-1": "kimi-k3.1-pro",
@@ -114,12 +91,6 @@ def alias_routes(model: str) -> list[tuple[str, str]]:
 # Anthropic 原生：8899 的 /v1/messages 由 core/workbuddy_native.py 直接调用
 # WorkBuddy 上游（6 号池 / sticky 缓存 / 账号×模型冷却 / token 刷新），不依赖 8789。
 ANTHROPIC_PATHS = ("/v1/messages", "/v1/messages/count_tokens")
-
-
-def native_stream_enabled() -> bool:
-    """真流式开关：和热加载共用同一份 RouteConfig 快照，避免双读源不一致。"""
-    from core.auto_route import current_config
-    return current_config().stream_mode.lower() == "native"
 
 
 def anthropic_message_to_sse(message: dict[str, Any]) -> list[str]:
@@ -303,41 +274,12 @@ def _has_answer_content(message: dict[str, Any]) -> bool:
 
 
 def _dispatch_platform_model(svc: HubService, model: str, req: dict[str, Any]) -> tuple[bool, dict[str, Any]]:
-    """若 model 是 平台/模型 前缀且平台非 workbuddy，调适配器返回 Anthropic dict。
-    返回 (handled, response)。"""
-    platform, _, real_model = model.partition("/")
-    if not real_model or platform == "workbuddy":
+    """本项目只保留 WorkBuddy；其它平台前缀直接明确拒绝。"""
+    platform, _, _ = model.partition("/")
+    if not platform or platform == "workbuddy":
         return False, {}
-    adapter = svc.adapters.get(platform)
-    if not adapter:
-        return True, {"type": "error", "error": {"type": "invalid_request",
-                      "message": f"未知平台 {platform}"}}
-    openai_req = {
-        "model": real_model,
-        "messages": _anthropic_to_openai_messages(req),
-        "max_tokens": req.get("max_tokens") or 4096,
-        "stream": False,  # 新平台统一走非流式聚合，避免两套流式翻译
-    }
-    # 工具定义：Anthropic input_schema → OpenAI function.parameters
-    tools = [{"type": "function", "function": {
-        "name": t["name"], "description": t.get("description") or "",
-        "parameters": t.get("input_schema") or {"type": "object", "properties": {}}}}
-        for t in (req.get("tools") or []) if isinstance(t, dict) and isinstance(t.get("name"), str)]
-    if tools:
-        openai_req["tools"] = tools
-        choice = (req.get("tool_choice") or {}).get("type") if isinstance(req.get("tool_choice"), dict) else None
-        if choice == "any":
-            openai_req["tool_choice"] = "required"
-        elif choice == "tool":
-            openai_req["tool_choice"] = {"type": "function", "function": {
-                "name": (req.get("tool_choice") or {}).get("name")}}
-        elif choice == "auto":
-            openai_req["tool_choice"] = "auto"
-    try:
-        result = svc.chat(platform, real_model, openai_req)
-    except Exception as e:
-        return True, {"type": "error", "error": {"type": "api_error", "message": str(e)[:200]}}
-    return True, _openai_to_anthropic(result, real_model)
+    return True, {"type": "error", "error": {"type": "invalid_request",
+                  "message": f"平台 {platform} 不存在（本项目仅支持 WorkBuddy）"}}
 
 
 
@@ -370,13 +312,6 @@ def cmd_status(svc: HubService, service: bool = False) -> None:
                 print(f"  [RUN ] {name}  127.0.0.1:{port}  PID {info['pid']}  HTTP {info['http']}")
             else:
                 print(f"  [STOP] {name}  127.0.0.1:{port}  {info['reason']}")
-        print("\n客户端版本（适配值 vs 本机实测；漂移建议跑 probe）")
-        from core.versions import drift_report
-        for r in drift_report(list(svc.adapters)):
-            flag = "DRIFT" if r["drifted"] else "~" if r["note"] else "OK"
-            cosy = f" cosy={r['cosy']}" if r["cosy"] else ""
-            print(f"  [{flag:5s}] {r['platform']:14s} 适配 {r['expected']:8s} / 本机 {r['actual']:10s}{cosy}"
-                  + (f"  ({r['note']})" if r["note"] else ""))
 
 
 def probe_service(port: int, probe_path: str) -> dict[str, Any]:
@@ -428,11 +363,8 @@ def cmd_probe(svc: HubService, platform: str | None = None) -> int:
         if pid not in logged and platform is None:
             print(f"  [SKIP] {pid}: 未登录")
             continue
-        # 选最便宜且最常用的 DS 模型
-        from core.protocols import VERIFIED_MODELS
-        models = VERIFIED_MODELS.get(pid, {})
-        model = next((m for m in models if "deepseek" in m.lower()),
-                     next(iter(models), adapter.declared_models[0] if adapter.declared_models else ""))
+        # 用第一个声明模型做极小探测（本项目只有 WorkBuddy）
+        model = adapter.declared_models[0] if adapter.declared_models else "deepseek-v4.1-flash"
         try:
             r = svc.chat(pid, model, {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 1})
             choices = r.get("choices") or []
@@ -449,9 +381,9 @@ def cmd_probe(svc: HubService, platform: str | None = None) -> int:
 
 
 def cmd_sync(svc: HubService) -> None:
-    """扫描并纳管所有平台账号：WorkBuddy 写网关池+bind 签到，其余平台报告当前账号。"""
+    """扫描并纳管 WorkBuddy 账号：写网关池 + bind 签到快照。"""
     from core.sync import sync_all, sync_client_session
-    # 先做全平台纳管，再把客户端当前登录的新令牌同步到网关池+快照。
+    # 先纳管已发现账号，再把客户端当前登录的新令牌同步到网关池+快照。
     # 顺序很重要：sync_all 会用旧快照写池，若放在后面会覆盖刚同步的新令牌。
     report = sync_all(svc)
     session = sync_client_session()
@@ -467,9 +399,6 @@ def cmd_sync(svc: HubService) -> None:
     skipped = wb.get("bind_skipped", [])
     if skipped:
         print(f"  已纳管 {len(skipped)} 个：{', '.join(skipped)}")
-    print("其它平台当前账号：")
-    for platform, accts in (report.get("platforms") or {}).items():
-        print(f"  {platform:14s}: {', '.join(accts) if accts else '未登录'}")
 
 
 def cmd_session_sync() -> int:
@@ -501,7 +430,6 @@ def cmd_config_check() -> int:
     errors: list[str] = []
     required = [ROOT / "config" / "workbuddy-gateway.json"]
     jsons = required + [ROOT / "config" / "auto-route.json",
-                        ROOT / "config" / "versions.json",
                         ROOT / "data" / "aliases.json",
                         ROOT / "data" / "limits.json"]
     for p in jsons:
@@ -514,7 +442,7 @@ def cmd_config_check() -> int:
         except ValueError as e:
             errors.append(f"{p.name}: JSON 损坏 {e}")
     # auto-route 平台名校验（直接从磁盘读，不依赖进程当前热加载状态）
-    known = {"workbuddy", "xiaohuanxiong", "traework", "qwenwork"}
+    known = {"workbuddy"}
     ar_cfg = ROOT / "config" / "auto-route.json"
     if ar_cfg.exists():
         try:
@@ -604,18 +532,13 @@ def cmd_selftest(svc: HubService, offline: bool = False, as_json: bool = False) 
         if not as_json:
             print(f"  [SKIP] {skipped[-1]}")
     else:
-        smoke_platform = None
-        for pid in ("workbuddy", "qwenwork", "xiaohuanxiong", "traework"):
-            if any(p["platform"] == pid and p["ok"] for p in status["platforms"]):
-                smoke_platform = pid
-                break
-        if not smoke_platform:
-            skipped.append("网关 chat 冒烟（无已登录平台）")
+        if not any(p["platform"] == "workbuddy" and p["ok"] for p in status["platforms"]):
+            skipped.append("网关 chat 冒烟（WorkBuddy 未登录）")
             if not as_json:
                 print(f"  [SKIP] {skipped[-1]}")
         else:
-            model = "claude-sonnet-1" if smoke_platform == "workbuddy" else \
-                next(iter(svc.adapters[smoke_platform].declared_models), "")
+            smoke_platform = "workbuddy"
+            model = "claude-sonnet-1"
             chat = svc.chat(smoke_platform, model,
                             {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 8})
             choices = chat.get("choices") or []
@@ -752,23 +675,11 @@ PAGE = r"""<!DOCTYPE html>
     <div class="panel">
       <div class="panel-head"><span class="panel-title">模型限流状态</span><span class="panel-note" id="status-meta"></span></div>
       <div id="model-status" class="dim" style="padding:14px">加载中…</div>
-    </div>
-    <div class="panel" style="margin-top:14px">
-      <div class="panel-head"><span class="panel-title">平台用量统计（route-log）</span><span class="panel-note">route-log 统计；WorkBuddy 用量见上方“用量”卡片</span></div>
-      <div id="platform-usage" class="dim" style="padding:14px">加载中…</div>
-    </div>
-    <div class="panel" style="margin-top:14px">
-      <div class="panel-head"><span class="panel-title">路由观测</span><span class="panel-note" id="route-meta">成功率 / 最近50</span></div>
-      <div style="padding:10px 14px 0">
+      <div style="padding:10px 14px 14px">
         <input id="release-session" placeholder="session hash / 会话键" style="width:60%;padding:6px;background:#1f2937;color:#e5e7eb;border:1px solid #374151;border-radius:6px">
         <button onclick="releaseSession()" style="background:#b45309">释放会话绑定</button>
         <span id="release-result" class="panel-note" style="margin-left:8px"></span>
       </div>
-      <div id="route-stats" class="dim" style="padding:14px">加载中…</div>
-    </div>
-    <div class="panel" style="margin-top:14px">
-      <div class="panel-head"><span class="panel-title">并发状态</span><span class="panel-note">非 WorkBuddy 渠道；in_flight / waiting / limit</span></div>
-      <div id="concurrency" class="dim" style="padding:14px">加载中…</div>
     </div>
   </div>
   </div>
@@ -801,10 +712,8 @@ function avatar(name, key) {
 let CACHE = {};
 function renderCredits(data) {
   CACHE.overview = data;
-  // WorkBuddy 账号排在最前，其余平台随后；同平台内按余额高的在前
+  // 按余额从高到低排序
   const rows = [...(data.accounts || [])].sort((a,b) => {
-    if (a.platform === 'workbuddy' && b.platform !== 'workbuddy') return -1;
-    if (b.platform === 'workbuddy' && a.platform !== 'workbuddy') return 1;
     const ar = typeof a.remain === 'number' ? a.remain : -1;
     const br = typeof b.remain === 'number' ? b.remain : -1;
     return br - ar;
@@ -814,13 +723,10 @@ function renderCredits(data) {
   const withTotal = ok.filter(r=>typeof r.total==='number' && r.total>0);
   const total = withTotal.reduce((s,r)=>s+r.total,0);
   const used = total ? total - withTotal.reduce((s,r)=>s+r.remain,0) : 0;
-  const u = data.usage || {}, g = data.gains || {};
+  const u = data.usage || {};
   document.getElementById('meta').textContent = '更新于 ' + data.at + ' · 自动刷新';
   document.getElementById('kpis').innerHTML = [
-    ['平台 / 账号', new Set(rows.map(r=>r.platform)).size + ' / ' + rows.length, '已接入 / 已发现'],
-    ['总剩余', ok.length ? fmt(remain) : '—', '已提供余额的平台合计'],
-    ['今日净变化', fmt((g.today||0)-(u.today||0)), '签到 +' + fmt(g.today||0) + ' · 消耗 -' + fmt(u.today||0)],
-    ['今日签到', '+' + fmt(g.today||0), '积分入账'],
+    ['总剩余', ok.length ? fmt(remain) : '—', 'WorkBuddy 账号余额合计'],
   ].map(([label,value,sub]) => `<div class="kpi"><div class="kpi-label">${label}</div><div class="kpi-value">${value}</div><div class="kpi-sub">${sub}</div></div>`).join('');
   document.getElementById('accounts').innerHTML = rows.map(r => {
     const key = r.key || r.platform + ':' + r.uid;
@@ -848,15 +754,11 @@ function renderCredits(data) {
     </div>`;
   }).join('');
   const us = CACHE.usage || u;
-  const tt = us.token_today || {};
-  const tokenNote = tt.calls ? `全平台 token ${fmt(tt.in||0)}/${fmt(tt.out||0)} · ${tt.calls} 次` : '无 token 记录';
-  const xhxToday = us.xhx_today || 0;
-  const xhxNote = xhxToday ? ` · 含小浣熊 ${fmt(xhxToday)}` : '';
   document.getElementById('usage').innerHTML = [
-    ['今日', us.today, us.gains_today, 'WB+小浣熊 · ' + tokenNote + xhxNote],
-    ['近 7 天', us.last7, us.gains_last7, 'WB+小浣熊反代消耗'],
-    ['近 30 天', us.last30, us.gains_last30, 'WB+小浣熊反代消耗'],
-  ].map(([label,spent,gain,note]) => `<div class="usage-card"><div class="usage-label">${label}</div><div class="usage-value">-${fmt(spent)} <span style="font-size:13px;color:var(--ok)">+${fmt(gain)}</span></div><div class="usage-note">净 ${fmt((gain||0)-(spent||0))} · ${note}</div></div>`).join('');
+    ['今日', us.today, us.gains_today],
+    ['近 7 天', us.last7, us.gains_last7],
+    ['近 30 天', us.last30, us.gains_last30],
+  ].map(([label,spent,gain]) => `<div class="usage-card"><div class="usage-label">${label}</div><div class="usage-value">-${fmt(spent)} <span style="font-size:13px;color:var(--ok)">+${fmt(gain)}</span></div></div>`).join('');
 }
 function renderModelStatus(d) {
   const el = document.getElementById('model-status');
@@ -982,55 +884,15 @@ function closeLogin() {
   if (loginTimer) { clearInterval(loginTimer); loginTimer = null; }
   loginState = '';
 }
-function renderPlatformUsage(d) {
-  const el = document.getElementById('platform-usage');
-  const per = (d && d.platforms) || {};
-  const keys = Object.keys(per);
-  if (!keys.length) { el.innerHTML = '<div class="empty">暂无路由用量记录</div>'; return; }
-  const w = d.window || {};
-  const win = (label, days) => { const v = w[label] || {calls:0, in:0, out:0};
-    return `<span style="margin-right:14px">${days}：${v.calls} 次 / 入 ${v.in} / 出 ${v.out}</span>`; };
-  const summary = '<div class="panel-note" style="margin-bottom:8px">' +
-    win('today','今日') + win('last7','7天') + win('last30','30天') + '</div>';
-  el.innerHTML = summary + '<div class="table-wrap"><table><thead><tr><th>平台</th><th class="num">调用</th><th class="num">输入 tokens</th><th class="num">输出 tokens</th><th class="num">credit(若有)</th></tr></thead><tbody>' +
-    keys.map(k => { const v = per[k]; return `<tr><td>${k}</td><td class="num">${v.calls}</td><td class="num">${v.in}</td><td class="num">${v.out}</td><td class="num">${fmt(v.credit)}</td></tr>`; }).join('') +
-    '</tbody></table></div>';
-}
-function renderRouteStats(d) {
-  const el = document.getElementById('route-stats');
-  const per = (d && d.platforms) || {};
-  const keys = Object.keys(per);
-  if (!keys.length) { el.innerHTML = '<div class="empty">暂无路由记录</div>'; return; }
-  const rows = keys.map(k => { const v = per[k]; return `<tr><td>${k}</td><td class="num">${v.calls}</td><td class="num">${v.rate}%</td><td class="num">${v.fail}</td></tr>`; }).join('');
-  const recent = (d.recent || []).slice(-8).reverse().map(r =>
-    `<tr><td>${(r.ts||'').slice(11,19)}</td><td>${r.platform}</td><td>${r.reason}</td><td>${r.ok ? 'OK' : (r.error_type||'FAIL')}</td></tr>`).join('');
-  el.innerHTML = '<div class="table-wrap"><table><thead><tr><th>平台</th><th class="num">调用</th><th class="num">成功率</th><th class="num">失败</th></tr></thead><tbody>' + rows + '</tbody></table></div>' +
-    '<div class="panel-note" style="margin-top:10px">最近路由</div><div class="table-wrap"><table><thead><tr><th>时间</th><th>平台</th><th>原因</th><th>结果</th></tr></thead><tbody>' + recent + '</tbody></table></div>';
-}
 async function load() {
-  const [overview, models, usage, pusage, rstats, health] = await Promise.all([
+  const [overview, models, usage] = await Promise.all([
     fetch('/api/overview',{cache:'no-store'}).then(r=>r.json()),
     fetch('/api/models',{cache:'no-store'}).then(r=>r.json()),
     fetch('/api/usage',{cache:'no-store'}).then(r=>r.json()),
-    fetch('/api/platform-usage',{cache:'no-store'}).then(r=>r.json()),
-    fetch('/api/route-stats',{cache:'no-store'}).then(r=>r.json()),
-    fetch('/api/health',{cache:'no-store'}).then(r=>r.json()),
   ]);
   CACHE.usage = usage;
   renderCredits(overview);
   renderModelStatus(models);
-  renderPlatformUsage(pusage);
-  renderRouteStats(rstats);
-  renderConcurrency(health);
-}
-function renderConcurrency(d) {
-  const el = document.getElementById('concurrency');
-  const per = (d && d.rate_gate) || {};
-  const keys = Object.keys(per);
-  if (!keys.length) { el.innerHTML = '<div class="empty">暂无并发记录（WorkBuddy 走原生路径不经过此闸门）</div>'; return; }
-  el.innerHTML = '<div class="table-wrap"><table><thead><tr><th>平台</th><th class="num">in_flight</th><th class="num">waiting</th><th class="num">limit</th></tr></thead><tbody>' +
-    keys.map(k => { const v = per[k]; return `<tr><td>${k}</td><td class="num">${v.in_flight}</td><td class="num">${v.waiting}</td><td class="num">${v.parallel_limit}</td></tr>`; }).join('') +
-    '</tbody></table></div>';
 }
 load().catch(e => { document.getElementById('meta').textContent = '加载失败: ' + e; });
 setInterval(load, 10000);
@@ -1133,11 +995,6 @@ class PanelHandler(LocalOnlyMixin, BaseHTTPRequestHandler):
             self._json(self.svc.status())
         elif path == "/api/usage":
             self._json(self.svc.usage())
-        elif path == "/api/platform-usage":
-            self._json(self.svc.platform_usage())
-        elif path == "/api/route-stats":
-            from core.auto_route import route_stats
-            self._json(route_stats())
         elif path == "/api/models":
             self._json(self.svc.model_status())
         elif path == "/api/limits":
@@ -1380,9 +1237,7 @@ class GatewayHandler(LocalOnlyMixin, BaseHTTPRequestHandler):
         except ValueError:
             self._json({"type": "error", "error": {"type": "invalid_request", "message": "invalid json"}}, 400)
             return
-        # 平台前缀分发：
-        #   workbuddy/模型 → 剥掉前缀，走原生协议（上游不认识带前缀的模型名，直接传会 11102）
-        #   其它平台/模型   → 走对应适配器
+        # workbuddy/模型 前缀：剥掉后走原生协议（上游不认识带前缀的模型名，直接传会 11102）
         model_name = payload.get("model") if isinstance(payload.get("model"), str) else ""
         forced_wb = False
         if model_name.startswith("workbuddy/"):
@@ -1421,54 +1276,6 @@ class GatewayHandler(LocalOnlyMixin, BaseHTTPRequestHandler):
                 aff = affinity_keys(payload, self.headers.get("x-hub-session"))
                 router = get_sticky_router(routes)
                 picked = router.pick(aff, logged, model=normalize_alias(model_name))
-        if picked and picked[0] != "workbuddy":
-            # 真流式：仅小浣熊 + 纯文本 + stream:true + 开关开启；失败自动回退聚合路径。
-            if (payload.get("stream") is True and picked and picked[0] in ("xiaohuanxiong", "traework")
-                    and feature == "plain" and native_stream_enabled()):
-                if self._native_stream_anthropic(picked[0], picked[1], payload, shash):
-                    return
-            # 非 WorkBuddy：适配器只能非流式聚合 → 用 _auto_chat 走 svc.chat 并包装 SSE
-            pid, mid = picked
-            oa_payload = {
-                "model": mid,
-                "messages": _anthropic_to_openai_messages(payload),
-                "max_tokens": payload.get("max_tokens") or 4096,
-                "stream": False,
-            }
-            # tools 转成 OpenAI 格式（Anthropic input_schema → function.parameters）
-            tools = [{"type": "function", "function": {
-                "name": t["name"], "description": t.get("description") or "",
-                "parameters": t.get("input_schema") or {"type": "object", "properties": {}}}}
-                for t in (payload.get("tools") or []) if isinstance(t, dict) and isinstance(t.get("name"), str)]
-            if tools:
-                oa_payload["tools"] = tools
-            aff = affinity_keys(payload, self.headers.get("x-hub-session"))
-            result = self._auto_chat(oa_payload, model_name, preferred, shash, "anthropic",
-                                     first_route=picked, aff_keys=aff,
-                                     request_id=getattr(self, "_request_id", ""))
-            err = result.get("error") or {}
-            if "error" in result:
-                self._json({"type": "error", "error": {"type": "api_error",
-                            "message": str(err.get("message") or err)[:300]}}, 400)
-                return
-            if not _has_answer_content(_openai_to_anthropic(result, mid)):
-                self._json({"type": "error", "error": {"type": "api_error",
-                            "message": "上游返回空内容（可能排队）"}}, 400)
-                return
-            if payload.get("stream") is True:
-                self.send_response(200)
-                self.send_header("content-type", "text/event-stream; charset=utf-8")
-                self.send_header("cache-control", "no-cache")
-                self.send_header("x-accel-buffering", "no")
-                self.send_header("x-wb-model-used", mid)
-                self.end_headers()
-                for chunk in anthropic_message_to_sse(result):
-                    self.wfile.write(chunk.encode("utf-8"))
-                    self.wfile.flush()
-            else:
-                # 非流式 Anthropic 客户端必须拿到 Anthropic message，而不是 OpenAI completion。
-                self._json(_openai_to_anthropic(result, mid), 200)
-            return
         if picked and picked[0] == "workbuddy":
             payload = {**payload, "model": picked[1]}
         elif model_name in ALIAS_ROUTES:
@@ -1482,7 +1289,7 @@ class GatewayHandler(LocalOnlyMixin, BaseHTTPRequestHandler):
             self._json({"type": "error", "error": {"type": "api_error",
                         "message": f"网关内部错误：{str(e)[:150]}"}}, 500)
             return
-        # WorkBuddy 原生路径也记一条路由日志（与其它平台口径一致）。
+        # WorkBuddy 原生路径也记一条路由日志，保持面板统计口径统一。
         # 流式时 usage 要等生成器消费完才有值，所以推迟到流结束后再记，
         # 否则 in/out 恒为空，面板 token 统计对 WB 完全失效。
         def _wb_route_log(ok_flag: bool | None = None) -> None:
@@ -1560,78 +1367,6 @@ class GatewayHandler(LocalOnlyMixin, BaseHTTPRequestHandler):
             GatewayHandler._logged_cache = (now, frozenset(out))
             return out
 
-    def _native_stream_anthropic(self, platform: str, mid: str, payload: dict[str, Any], shash: str) -> bool:
-        """实验真流式 → Anthropic SSE。返回 False 表示失败，调用方回退聚合路径。"""
-        import core.protocols as pr
-        import core.workbuddy_native as wn
-        from core.auto_route import route_log
-        from core.governance import RATE_GATE
-        oa_payload = {
-            "model": mid,
-            "messages": _anthropic_to_openai_messages(payload),
-            "max_tokens": payload.get("max_tokens") or 4096,
-        }
-        started = False
-        from contextlib import ExitStack
-        try:
-            with ExitStack() as stack:
-                # 真流式也要占用账号槽位：用实际登录账号 uid，与聚合路径共享同一闸门。
-                acct_uid = "default"
-                try:
-                    accts = self.svc.adapters[platform].discover_accounts()
-                    if accts:
-                        acct_uid = accts[0].uid
-                except Exception:
-                    pass
-                stack.enter_context(RATE_GATE.slot(platform, acct_uid))
-                if platform == "xiaohuanxiong":
-                    chunks = pr.stream_chat_xiaohuanxiong(mid, oa_payload)
-                elif platform == "traework":
-                    chunks = pr.stream_chat_traework(mid, oa_payload)
-                else:
-                    return False
-                first = next(chunks, None)
-                if first is None:
-                    return False
-                self.send_response(200)
-                self.send_header("content-type", "text/event-stream; charset=utf-8")
-                self.send_header("cache-control", "no-cache")
-                self.send_header("x-accel-buffering", "no")
-                self.send_header("x-wb-model-used", mid)
-                self.end_headers()
-                started = True
-                tr = wn.AnthropicTranslator(mid, 0)
-                had_text = False
-                for event, data in tr.push(first):
-                    self.wfile.write(wn.format_sse(event, data).encode("utf-8"))
-                    self.wfile.flush()
-                    if event == "content_block_delta" and (data.get("delta") or {}).get("type") == "text_delta":
-                        had_text = True
-                for ch in chunks:
-                    for event, data in tr.push(ch):
-                        self.wfile.write(wn.format_sse(event, data).encode("utf-8"))
-                        self.wfile.flush()
-                        if event == "content_block_delta" and (data.get("delta") or {}).get("type") == "text_delta":
-                            had_text = True
-                for event, data in tr.finish():
-                    self.wfile.write(wn.format_sse(event, data).encode("utf-8"))
-                    self.wfile.flush()
-                route_log(endpoint="anthropic", session_hash=shash, platform=platform,
-                          model=mid, reason="native-stream", ok=had_text,
-                          request_id=getattr(self, "_request_id", ""))
-                return True
-        except (BrokenPipeError, ConnectionResetError):
-            return True
-        except Exception as e:
-            if started:
-                try:
-                    self.wfile.write(wn.format_sse("error", {"type": "error", "error": {
-                        "type": "api_error", "message": str(e)[:150]}}).encode("utf-8"))
-                    self.wfile.flush()
-                except (BrokenPipeError, ConnectionResetError):
-                    pass
-                return True
-            return False
 
 
     def _auto_chat(self, payload: dict[str, Any], model: str, preferred: str | None,

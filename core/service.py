@@ -56,7 +56,7 @@ class HubService:
         for adapter in self.adapters.values():
             try:
                 out.extend(adapter.discover_accounts())
-            except Exception as exc:  # 单个平台失败不影响其它平台
+            except Exception as exc:  # 单个账号失败不影响其它账号
                 out.append(Account(
                     platform=adapter.platform, uid="__error__",
                     label=f"{adapter.display_name} 发现账号失败",
@@ -90,7 +90,7 @@ class HubService:
         write_json(SNAPSHOT_FILE, history, backup=True)
 
         # 登录态健康探测：余额接口的 401 代表上游会话已吊销，本地 JWT 的
-        # expires_at 看不出来。只探 WorkBuddy：其它平台没有等价鉴权读接口。
+        # expires_at 看不出来，用余额接口做鉴权探测。
         # 探测带 5 分钟 TTL 缓存，且未知状态不覆盖旧结论，不会放大请求。
         try:
             from .health_probe import probe_account
@@ -122,17 +122,17 @@ class HubService:
         }
 
     def today_gains(self) -> dict[str, Any]:
-        """今日签到收益 = WorkBuddy 签到日志 + 新框架其它平台签到。
+        """今日签到收益 = WorkBuddy 签到日志（signin.log）+ 面板签到脚本日志。
 
         signin_gains() 日志缺失时正常返回 0（不抛异常），所以不能靠 except 兜底：
-        主动合并 data/signin.jsonl，避免非 WorkBuddy 平台的收益被吞掉。
+        主动合并 data/signin.jsonl，避免手动/计划任务签到的收益被漏掉。
         """
         try:
             g = wb_module().signin_gains()
             by_day = dict(g.get("by_day") or {})
         except Exception:
             by_day = {}
-        # 新框架 hub.py checkin 的收益（Trae/小浣熊等）
+        # hub.py checkin / 手动签到写入的收益
         from decimal import Decimal
         by_day_dec = {k: Decimal(str(v or 0)) for k, v in by_day.items()}
         for line in self._read_signin_log():
@@ -154,30 +154,16 @@ class HubService:
         return {"today": 0.0, "d7": 0.0, "d30": 0.0, "note": "用量统计待网关接入后启用"}
 
     def usage(self) -> dict[str, Any]:
-        """近 7/30 天消耗：WorkBuddy 网关日志 + 小浣熊积分流水合并，token 口径来自 route-log。"""
+        """近 7/30 天消耗：WorkBuddy 网关日志，token 口径来自 route-log。"""
         try:
             wb = wb_module()
             u = wb.usage_stats()
-            g = self.today_gains()  # 与面板今日签到同源（含非 WorkBuddy 平台）
+            g = self.today_gains()  # 与面板今日签到同源
             gb = g.get("byDay") or {}
             from decimal import Decimal
             g7 = money(sum((Decimal(str(v)) for d, v in gb.items() if self._within(d, 7)), Decimal(0)))
             g30 = money(sum((Decimal(str(v)) for d, v in gb.items() if self._within(d, 30)), Decimal(0)))
-            # 用户只使用反代、不使用小浣熊客户端，bills 流水即网关消耗，可与 WB 合并。
-            try:
-                import importlib
-                protocols = importlib.import_module("core.protocols")
-                xhx = protocols.xiaohuanxiong_usage()
-                xhx_by_day = xhx.get("by_day", {}) if xhx.get("ok") else {}
-            except Exception:
-                xhx_by_day = {}
-            wb_by_day = u.get("by_day", {}) or {}
-            merged: dict[str, Decimal] = {}
-            for day, value in {**wb_by_day}.items():
-                merged[day] = merged.get(day, Decimal(0)) + Decimal(str(value or 0))
-            for day, value in xhx_by_day.items():
-                merged[day] = merged.get(day, Decimal(0)) + Decimal(str(value or 0))
-            merged = {k: money(v) for k, v in sorted(merged.items())}
+            merged = u.get("by_day", {}) or {}
             today = datetime.now(TZ_CN).date().isoformat()
 
             def window(days: int) -> float:
@@ -186,7 +172,7 @@ class HubService:
                                            - datetime.strptime(d, "%Y-%m-%d").date()).days < days),
                                  Decimal(0)))
 
-            # token 用量仅作参考展示（各平台计价不同，不换算成 credit）。
+            # token 用量仅作参考展示，不换算成 credit。
             pu = self.platform_usage().get("window", {}).get("today") or {}
             token_today = {k: pu.get(k, 0) for k in ("calls", "in", "out")}
             return {
@@ -195,10 +181,7 @@ class HubService:
                 "gains_today": money(g.get("today", 0.0)), "gains_last7": g7,
                 "gains_last30": g30,
                 "token_today": token_today,
-                "xhx_by_day": xhx_by_day,
-                "xhx_today": xhx_by_day.get(today, 0.0),
-                "note": "消耗 = WorkBuddy 网关日志 + 小浣熊积分流水（均为反代消耗）；"
-                        "token 为全平台 route-log 参考值，不换算 credit",
+                "note": "消耗 = WorkBuddy 网关日志；token 为 route-log 参考值，不换算 credit",
                 "ok": True,
             }
         except Exception as e:
@@ -206,7 +189,7 @@ class HubService:
                     "note": f"用量统计读取失败：{str(e)[:100]}", "ok": False}
 
     def platform_usage(self) -> dict[str, Any]:
-        """从 route-log 聚合各平台 token/credit 用量（非 WorkBuddy 也可见）。"""
+        """从 route-log 聚合 token/credit 用量（本项目只有 WorkBuddy）。"""
         from .auto_route import LOG_FILE
         from decimal import Decimal
         per: dict[str, dict[str, Any]] = {}
@@ -299,9 +282,8 @@ class HubService:
                     "ok": r.ok, "status": r.status,
                     "gained": r.gained, "message": r.message,
                 }
-                # 无签到能力的平台（如 QwenWork：积分由上游自动发放）不是"签到失败"，
-                # 定时全量签到不应每 4 小时写一条 UNSUPPORTED 噪音日志。
-                # 显式 --platform 指定时仍返回说明，避免用户以为命令没执行。
+                # 适配器若返回 UNSUPPORTED（如未来某些账号类型无签到能力）不算失败：
+                # 定时全量签到不应每 4 小时写一条噪音日志；显式 --platform 才返回说明。
                 if r.status == "UNSUPPORTED" and not platform:
                     continue
                 results.append(item)
@@ -329,7 +311,7 @@ class HubService:
             "updatedAt": now_ms(),
             "updatedLocal": datetime.now(TZ_CN).strftime("%m-%d %H:%M:%S"),
             "limits": all_limits,
-            "note": "WorkBuddy 限流来自统一网关 ratelimit.json，其余平台待网关接入",
+            "note": "WorkBuddy 限流来自统一网关 ratelimit.json",
         }
         write_json(LIMITS_FILE, data, backup=True)
         return data

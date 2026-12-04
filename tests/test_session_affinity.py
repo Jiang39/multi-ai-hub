@@ -36,7 +36,7 @@ class SaltTests(unittest.TestCase):
 
 class PerModelBindingTests(unittest.TestCase):
     def test_per_model_keys_coexist_with_legacy(self):
-        routes = (("workbuddy", "m"), ("traework", "m"))
+        routes = (("workbuddy", "m"), ("workbuddy", "m2"))
         router = rp.StickyRouter(routes)
         session = "sess-1"
         p1 = router.pick(session, None, model="hy4")
@@ -51,7 +51,7 @@ class PerModelBindingTests(unittest.TestCase):
         self.assertEqual(p_other, p2)
 
     def test_release_removes_exact_model_binding(self):
-        routes = (("workbuddy", "m"), ("traework", "m"))
+        routes = (("workbuddy", "m"), ("workbuddy", "m2"))
         router = rp.StickyRouter(routes)
         session = "sess-release"
         router.pick(session, None, model="hy4")
@@ -59,17 +59,17 @@ class PerModelBindingTests(unittest.TestCase):
         self.assertNotIn(f"{session}|{routes}|model:hy4", router._sticky)
 
     def test_per_model_key_survives_reload(self):
-        routes = (("workbuddy", "m"), ("traework", "m"))
+        routes = (("workbuddy", "m"), ("workbuddy", "m2"))
         session = "sess-reload"
         ck = f"{session}|{routes}|model:hy4"
         with mock.patch.object(rp, "_PERSISTED_STICKY",
-                               {ck: ["traework", "m", 0]}):
+                               {ck: ["workbuddy", "m", 0]}):
             router = rp.StickyRouter(routes)
         self.assertIn(ck, router._sticky)
-        self.assertEqual(router.pick(session, None, model="hy4"), ("traework", "m"))
+        self.assertEqual(router.pick(session, None, model="hy4"), ("workbuddy", "m"))
 
     def test_release_all_model_bindings(self):
-        routes = (("workbuddy", "m"), ("traework", "m"))
+        routes = (("workbuddy", "m"), ("workbuddy", "m2"))
         router = rp.StickyRouter(routes)
         session = "sess-all"
         router.pick(session, None, model="hy4")
@@ -84,7 +84,7 @@ class ReleaseSessionTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             sticky_file = root / "sticky.json"
-            routes = (("workbuddy", "m"), ("traework", "m"))
+            routes = (("workbuddy", "m"), ("workbuddy", "m2"))
             key = "sess-disk"
             ck = f"{key}|{routes}"
             sticky_file.write_text(json.dumps({ck: ["workbuddy", "m", 0]}))
@@ -99,14 +99,14 @@ class ReleaseSessionTests(unittest.TestCase):
             self.assertEqual(json.loads(sticky_file.read_text()), {})
 
     def test_release_session_with_model_only_clears_that_model(self):
-        routes = (("workbuddy", "m"), ("traework", "m"))
+        routes = (("workbuddy", "m"), ("workbuddy", "m2"))
         session = "sess-model-filter"
         ck_hy4 = f"{session}|{routes}|model:hy4"
         ck_ds = f"{session}|{routes}|model:deepseek"
-        data = {ck_hy4: ["workbuddy", "m", 0], ck_ds: ["traework", "m", 0]}
+        data = {ck_hy4: ["workbuddy", "m", 0], ck_ds: ["workbuddy", "m", 0]}
         router = rp.StickyRouter(routes)
         router._sticky[ck_hy4] = (("workbuddy", "m"), 0)
-        router._sticky[ck_ds] = (("traework", "m"), 0)
+        router._sticky[ck_ds] = (("workbuddy", "m2"), 0)
         with mock.patch.object(rp, "STICKY_FILE", Path("unused")), \
              mock.patch.object(rp, "_STICKY_ROUTERS", {"r": router}), \
              mock.patch.object(rp, "_PERSISTED_STICKY", dict(data)):
@@ -117,7 +117,7 @@ class ReleaseSessionTests(unittest.TestCase):
 
     def test_model_filter_exact_not_substring(self):
         """model=hy4 不能误清 hy4flash-free 的绑定。"""
-        routes = (("workbuddy", "m"), ("traework", "m"))
+        routes = (("workbuddy", "m"), ("workbuddy", "m2"))
         session = "sess-exact"
         ck_full = f"{session}|{routes}|model:hy4flash-free"
         router = rp.StickyRouter(routes)

@@ -43,17 +43,16 @@ class ConfigReloadTests(unittest.TestCase):
         bak = cfg.read_text(encoding="utf-8") if cfg.exists() else None
         try:
             cfg.write_text(json.dumps({"toolCapable": ["workbuddy"],
-                                       "plainCapable": ["workbuddy", "xiaohuanxiong"],
+                                       "plainCapable": ["workbuddy"],
                                        "streamMode": "native"}), encoding="utf-8")
             snap = ar.reload_config()
             self.assertEqual(sorted(snap.tool_capable), ["workbuddy"])
             self.assertEqual(snap.stream_mode, "native")
-            self.assertEqual(ar.filter_routes([("workbuddy", "a"), ("xiaohuanxiong", "b")],
-                                              "tools", None), [("workbuddy", "a")])
-            self.assertEqual(ar.config_snapshot()["plainCapable"],
-                             ["workbuddy", "xiaohuanxiong"])
+            self.assertEqual(ar.filter_routes([("workbuddy", "a"), ("workbuddy", "b")],
+                                              "tools", None), [("workbuddy", "a"), ("workbuddy", "b")])
+            self.assertEqual(ar.config_snapshot()["plainCapable"], ["workbuddy"])
             # 熔断排除即使在 logged 回退时也不能被绕过
-            self.assertEqual(ar.filter_routes([("workbuddy", "a"), ("xiaohuanxiong", "b")],
+            self.assertEqual(ar.filter_routes([("workbuddy", "a"), ("workbuddy", "b")],
                                               "tools", {"workbuddy"},
                                               exclude={"workbuddy"}), [])
         finally:
@@ -77,28 +76,6 @@ class BackupRecoveryTests(unittest.TestCase):
 
 
 class ReasoningSeparationTests(unittest.TestCase):
-    def test_json_chat_keeps_reasoning_out_of_content(self):
-        from core.protocols import _parse_json_chat, _openai_response
-        raw = json.dumps({"choices": [{"message": {
-            "content": "答案", "reasoning_content": "Think in English"}}],
-            "usage": {"prompt_tokens": 1, "completion_tokens": 2}})
-        text, usage = _parse_json_chat(raw)
-        self.assertEqual(text, "答案")
-        out = _openai_response("m", text, usage)
-        msg = out["choices"][0]["message"]
-        self.assertEqual(msg["content"], "答案")
-        self.assertEqual(msg["reasoning_content"], "Think in English")
-
-    def test_json_chat_reasoning_only_does_not_become_answer(self):
-        from core.protocols import _parse_json_chat, _openai_response
-        raw = json.dumps({"choices": [{"message": {
-            "content": "", "reasoning_content": "English reasoning"}}], "usage": {}})
-        text, usage = _parse_json_chat(raw)
-        self.assertEqual(text, "")
-        out = _openai_response("m", text, usage)
-        self.assertEqual(out["choices"][0]["message"]["content"], "")
-        self.assertEqual(out["choices"][0]["message"]["reasoning_content"], "English reasoning")
-
     def test_anthropic_thinking_block_and_sse(self):
         import hub
         result = {"choices": [{"message": {"content": "答案",
@@ -200,23 +177,8 @@ class MetricsEndpointTests(unittest.TestCase):
 
 
 class StreamIntegrityTests(unittest.TestCase):
-    def test_truncated_empty_response_is_rejected(self):
-        """上游 max_tokens 截断且无正文时必须报错，不能当成功返回半截流。"""
-        from core.protocols import _parse_json_chat
-        raw = json.dumps({"choices": [{"message": {"content": ""},
-                                       "finish_reason": "length"}], "usage": {}})
-        with self.assertRaises(RuntimeError):
-            _parse_json_chat(raw)
-
-    def test_min_max_tokens_applied(self):
-        """minMaxTokens 下限生效，避免客户端传小值导致上游截断。"""
-        from core.protocols import _min_max_tokens
-        self.assertGreaterEqual(_min_max_tokens(), 0)  # 配置为 8192 时为 8192
-
-
-class CheckinNoiseTests(unittest.TestCase):
     def test_unsupported_platform_skipped_in_full_checkin(self):
-        """全量定时签到不为无签到能力平台（QwenWork）写噪音日志。"""
+        """全量定时签到不为无签到能力的账号写噪音日志。"""
         from core.service import HubService
         from core.adapter import load_registry
         from core.models import SigninResult
@@ -232,30 +194,19 @@ class CheckinNoiseTests(unittest.TestCase):
             def checkin(self, acct):
                 return SigninResult(ok=False, status='UNSUPPORTED', gained=0, message='自动发放')
 
-        svc.adapters['qwenwork'] = FakeAdapter()
+        svc.adapters['fake'] = FakeAdapter()
         with unittest.mock.patch.object(svc, '_append_signin_log') as log:
             res = svc.run_checkin(None)
-            self.assertFalse([x for x in res if x['platform'] == 'qwenwork'])
+            self.assertFalse([x for x in res if x['platform'] == 'fake'])
             self.assertFalse([c.args[0] for c in log.call_args_list
-                              if c.args[0]['platform'] == 'qwenwork'])
+                              if c.args[0]['platform'] == 'fake'])
         with unittest.mock.patch.object(svc, '_append_signin_log') as log:
-            res = svc.run_checkin('qwenwork')
+            res = svc.run_checkin('fake')
             self.assertEqual(len(res), 1)
             self.assertEqual(log.call_count, 1)
 
 
 class FinishReasonTests(unittest.TestCase):
-    def test_upstream_finish_reason_is_forwarded(self):
-        """上游 finish_reason=length 必须透传，客户端才知道正文被截断。"""
-        from core.protocols import _parse_json_chat, _openai_response
-        import json
-        raw = json.dumps({"choices": [{"message": {"content": "半截"},
-                                       "finish_reason": "length"}], "usage": {}})
-        out = _openai_response("m", *_parse_json_chat(raw)[:2])
-        self.assertEqual(out["choices"][0]["finish_reason"], "length")
-
-
-class UsageCoverageTests(unittest.TestCase):
     def test_usage_exposes_token_coverage(self):
         """usage 必须带全平台 token 口径，消除非 WB 平台统计盲区。"""
         from core.service import HubService
@@ -267,32 +218,3 @@ class UsageCoverageTests(unittest.TestCase):
         self.assertIn("in", u["token_today"])
         self.assertIn("out", u["token_today"])
         self.assertIn("credit", u["note"])
-
-    def test_usage_exposes_xiaohuanxiong_bills(self):
-        """usage 必须给出小浣熊按日消耗并合并到总消耗。"""
-        from core.service import HubService
-        from core.adapter import load_registry
-        u = HubService(load_registry()).usage()
-        self.assertIn("xhx_today", u)
-        self.assertIn("xhx_by_day", u)
-        self.assertGreaterEqual(u["xhx_today"], 0)
-
-    def test_xhx_usage_is_cached(self):
-        """bills 拉取加 60 秒 TTL 缓存，避免面板每 10 秒打上游。"""
-        from core import protocols as pr
-        from unittest import mock
-        saved = dict(pr._XHX_USAGE_CACHE)
-        try:
-            pr._XHX_USAGE_CACHE.update({"at": 0.0, "data": {}})
-            ok_payload = json.dumps({"code": 0, "data": {"items": [
-                {"points": -1, "created_at": "2026-11-30T10:00:00+08:00"}]}})
-            with mock.patch.object(pr, "_request", return_value=(200, ok_payload)) as req:
-                pr.xiaohuanxiong_usage()
-                pr.xiaohuanxiong_usage()
-                self.assertEqual(req.call_count, 1)
-        finally:
-            pr._XHX_USAGE_CACHE.update(saved)
-
-
-if __name__ == "__main__":
-    unittest.main()

@@ -198,20 +198,6 @@ class MoneyPrecisionTests(unittest.TestCase):
             merged += Decimal(str(v))
         self.assertEqual(money(merged), 1654.65)
 
-    def test_xhx_by_day_precision(self):
-        """xiaohuanxiong_usage 按日汇总不得留下浮点尾数。"""
-        import core.protocols as protocols
-        fake_rows = [
-            {"points": -0.1, "created_at": datetime.now(timezone(timedelta(hours=8))).strftime("%Y-%m-%d 10:00:00")},
-            {"points": -0.2, "created_at": datetime.now(timezone(timedelta(hours=8))).strftime("%Y-%m-%d 11:00:00")},
-        ]
-        with patch.object(protocols.pm, "xhx_session", return_value={"token": "t"}), \
-             patch.object(protocols, "_request", return_value=(200, json.dumps({"data": {"items": fake_rows}}))), \
-             patch.dict(protocols._XHX_USAGE_CACHE, {"at": 0, "data": None}):
-            out = protocols.xiaohuanxiong_usage()
-        self.assertTrue(out["ok"])
-        day = datetime.now(timezone(timedelta(hours=8))).strftime("%Y-%m-%d")
-        self.assertEqual(out["by_day"][day], 0.3)
 
 
 if __name__ == "__main__":

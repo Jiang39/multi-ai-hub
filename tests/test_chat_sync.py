@@ -91,6 +91,79 @@ class TestChatSyncParsing(unittest.TestCase):
         self.assertEqual(tcs[0]["function"]["name"], "get_weather")
         self.assertEqual(json.loads(tcs[0]["function"]["arguments"]), {"city": "Beijing"})
 
+    def test_no_index_argument_fragments_accumulate_to_same_call(self) -> None:
+        """无 index 的同一 tool_call 分片必须累加到同一个调用，而不是被拆成多个。"""
+        self.mock_fwd.return_value = (200, sse([
+            {"id": "cmb-5", "model": "m", "choices": [{"index": 0, "delta": {
+                "tool_calls": [{"id": "c1", "type": "function",
+                                "function": {"name": "f", "arguments": "{\"x\":"}}]}}]},
+            {"id": "cmb-5", "model": "m", "choices": [{"index": 0, "delta": {
+                "tool_calls": [{"id": "c1", "function": {"arguments": "1}"}}]}}]},
+            {"id": "cmb-5", "model": "m",
+             "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]},
+        ]))
+        r = wn.chat_sync("m", {"messages": [{"role": "user", "content": "go"}], "max_tokens": 64})
+        self.assertNotIn("error", r, r)
+        tcs = r["choices"][0]["message"]["tool_calls"]
+        self.assertEqual(len(tcs), 1)
+        self.assertEqual(tcs[0]["function"]["name"], "f")
+        self.assertEqual(json.loads(tcs[0]["function"]["arguments"]), {"x": 1})
+
+    def test_bool_index_does_not_collide_with_int_index(self) -> None:
+        """JSON false 与 0 在 Python dict 里是同一个 key，必须按类型标签隔离。"""
+        self.mock_fwd.return_value = (200, sse([
+            {"id": "cmb-b", "model": "m", "choices": [{"index": 0, "delta": {
+                "tool_calls": [{"index": 0, "id": "a", "type": "function",
+                                "function": {"name": "f", "arguments": "{\"x\":1}"}}]}}]},
+            {"id": "cmb-b", "model": "m", "choices": [{"index": 0, "delta": {
+                "tool_calls": [{"index": False, "id": "b", "type": "function",
+                                "function": {"name": "g", "arguments": "{\"y\":2}"}}]}}]},
+            {"id": "cmb-b", "model": "m",
+             "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]},
+        ]))
+        r = wn.chat_sync("m", {"messages": [{"role": "user", "content": "go"}], "max_tokens": 64})
+        self.assertNotIn("error", r, r)
+        tcs = r["choices"][0]["message"]["tool_calls"]
+        self.assertEqual(len(tcs), 2, tcs)
+        self.assertEqual({t["function"]["name"] for t in tcs}, {"f", "g"})
+
+    def test_parallel_tool_calls_without_index_isolated_by_id(self) -> None:
+        """回归：并行 tool_call 无 index 时必须按 id 隔离，不能把两个调用的参数拼在一起。"""
+        self.mock_fwd.return_value = (200, sse([
+            {"id": "cmb-3", "model": "m", "choices": [{"index": 0, "delta": {
+                "tool_calls": [{"id": "call_a", "type": "function",
+                                "function": {"name": "f", "arguments": "{\"x\":1}"}}]}}]},
+            {"id": "cmb-3", "model": "m", "choices": [{"index": 0, "delta": {
+                "tool_calls": [{"id": "call_b", "type": "function",
+                                "function": {"name": "g", "arguments": "{\"y\":2}"}}]}}]},
+            {"id": "cmb-3", "model": "m",
+             "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]},
+        ]))
+        r = wn.chat_sync("m", {"messages": [{"role": "user", "content": "go"}], "max_tokens": 64})
+        self.assertNotIn("error", r, r)
+        tcs = r["choices"][0]["message"]["tool_calls"]
+        self.assertEqual(len(tcs), 2)
+        self.assertEqual({t["function"]["name"] for t in tcs}, {"f", "g"})
+        by_name = {t["function"]["name"]: json.loads(t["function"]["arguments"]) for t in tcs}
+        self.assertEqual(by_name, {"f": {"x": 1}, "g": {"y": 2}})
+
+    def test_repeated_tool_name_fragments_not_concatenated(self) -> None:
+        """回归：流式里重复的 name 片段（同一个调用反复发全名）不能拼成 ff。"""
+        self.mock_fwd.return_value = (200, sse([
+            {"id": "cmb-4", "model": "m", "choices": [{"index": 0, "delta": {
+                "tool_calls": [{"id": "c1", "type": "function",
+                                "function": {"name": "f", "arguments": "{"}}]}}]},
+            {"id": "cmb-4", "model": "m", "choices": [{"index": 0, "delta": {
+                "tool_calls": [{"id": "c1", "function": {"name": "f", "arguments": "\"x\":1}"}}]}}]},
+            {"id": "cmb-4", "model": "m",
+             "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]},
+        ]))
+        r = wn.chat_sync("m", {"messages": [{"role": "user", "content": "go"}], "max_tokens": 64})
+        self.assertNotIn("error", r, r)
+        tcs = r["choices"][0]["message"]["tool_calls"]
+        self.assertEqual(len(tcs), 1)
+        self.assertEqual(tcs[0]["function"]["name"], "f")
+
     def test_upstream_error(self) -> None:
         """429 应返回 error 而不是空内容，且不抛异常。
 

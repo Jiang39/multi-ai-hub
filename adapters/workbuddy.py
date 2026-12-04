@@ -74,7 +74,8 @@ class WorkBuddyAdapter(PlatformAdapter):
             return Credits(ok=False, error=str(e)[:200])
         for r in rows:
             uid = str(r.get("uidFull") or r.get("uid") or r.get("uin"))
-            if uid == account.uid or str(r.get("uin")) == account.uin:
+            # uid 唯一；uin 只在双方都非空时作为补充匹配，避免空 uin 互相误配。
+            if uid == account.uid or (account.uin and str(r.get("uin") or "") == account.uin):
                 ok = bool(r.get("ok"))
                 return Credits(
                     ok=ok, remain=float(r.get("remain") or 0), total=float(r.get("total") or 0),

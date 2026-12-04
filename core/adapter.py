@@ -1,8 +1,4 @@
-"""平台适配器接口。
-
-每个平台（qwenwork / xiaohuanxiong / traework / workbuddy）实现这五个方法。
-未接协议的适配器继承 StubAdapter 即可：框架能发现、能显示、能跳过，
-但不会伪造签到成功或额度数字。
+"""平台适配器接口（本项目只保留 WorkBuddy）。
 
 关于凭据：discover_accounts() 只读本机登录态文件并提取非敏感标识，
 绝不返回令牌；令牌由适配器内部在 chat() / checkin() 时读取，不出适配器边界。
@@ -61,61 +57,15 @@ class PlatformAdapter(ABC):
             return False, "未发现本机登录态"
         return True, f"发现 {len(accts)} 个账号"
 
-    def protocol_health(self) -> tuple[bool, str]:
-        """新平台共用：登录态可读性 + 治理层临时停用状态（零网络）。"""
-        from core import protocols as pr
-        from core.governance import GOVERNANCE
-
-        ok, detail = pr.probe(self.platform)
-        if not ok:
-            return False, detail
-        accts = self.discover_accounts()
-        disabled = [a for a in accts if GOVERNANCE.is_disabled(self.platform, a.uid)]
-        base = f"已登录：{accts[0].label}" if accts else "登录态可读"
-        if disabled:
-            return False, f"{base}；{len(disabled)} 个账号临时停用（连续失败）"
-        return True, base
-
-
-class StubAdapter(PlatformAdapter):
-    """协议待补的适配器：框架可枚举，但所有动作明确返回 UNSUPPORTED。
-
-    这样面板能展示「4 家平台已接入、协议待补」，不会把未实现的平台
-    误显示成额度 0 或签到失败。
-    """
-
-    stub_reason: str = "协议待补：需安装客户端并实测登录态与接口后实现"
-
-    def discover_accounts(self) -> list[Account]:
-        return []
-
-    def fetch_credits(self, account: Account) -> Credits:
-        return Credits(ok=False, error=self.stub_reason)
-
-    def checkin(self, account: Account) -> SigninResult:
-        return SigninResult(ok=False, status="UNSUPPORTED", message=self.stub_reason)
-
-    def fetch_limits(self, accounts: list[Account]) -> list[ModelLimit]:
-        return []
-
-    def chat(self, account: Account, model: str, payload: dict[str, Any]) -> dict[str, Any]:
-        return {"error": {"message": self.stub_reason, "type": "unsupported"}}
-
-    def health(self) -> tuple[bool, str]:
-        return False, self.stub_reason
-
-
 def load_registry() -> dict[str, PlatformAdapter]:
-    """加载所有适配器实例。导入失败不拖垮整个框架。"""
-    from adapters import qwenwork, traework, workbuddy, xiaohuanxiong
+    """加载适配器实例（本项目只保留 WorkBuddy）。导入失败不拖垮整个框架。"""
+    from adapters import workbuddy
 
     registry: dict[str, PlatformAdapter] = {}
-    for module in (qwenwork, xiaohuanxiong, traework, workbuddy):
+    for module in (workbuddy,):
         for attr in dir(module):
             cls = getattr(module, attr)
             if isinstance(cls, type) and issubclass(cls, PlatformAdapter) and cls is not PlatformAdapter:
-                if cls is StubAdapter:
-                    continue
                 inst = cls()
                 if inst.platform:
                     registry[inst.platform] = inst

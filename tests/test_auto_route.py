@@ -8,8 +8,8 @@ from core.auto_route import (RouteConfig, affinity_keys, filter_routes,
 from core.route_policy import get_sticky_router
 
 ROUTES = [
-    ("workbuddy", "m"), ("traework", "m"), ("xiaohuanxiong", "m"),
-    ("qwenwork", "m"),
+    ("workbuddy", "m"), ("workbuddy", "m2"), ("workbuddy", "m3"),
+    ("workbuddy", "m4"),
 ]
 
 
@@ -31,22 +31,22 @@ class FeatureTests(unittest.TestCase):
 class PoolTests(unittest.TestCase):
     def test_tools_pool_only_capable(self):
         # 显式默认能力池，避免测试受运行时 config/auto-route.json 影响。
-        cfg = RouteConfig(True, frozenset({"workbuddy", "xiaohuanxiong"}),
-                          frozenset({"workbuddy", "xiaohuanxiong", "traework", "qwenwork"}), "", 0)
+        cfg = RouteConfig(True, frozenset({"workbuddy", "workbuddy"}),
+                          frozenset({"workbuddy", "workbuddy", "workbuddy", "workbuddy"}), "", 0)
         pool = filter_routes(ROUTES, "tools", {p for p, _ in ROUTES}, config=cfg)
-        self.assertEqual({p for p, _ in pool}, {"workbuddy", "xiaohuanxiong"})
+        self.assertEqual({p for p, _ in pool}, {"workbuddy", "workbuddy"})
 
     def test_plain_pool_all(self):
-        cfg = RouteConfig(True, frozenset({"workbuddy", "xiaohuanxiong"}),
-                          frozenset({"workbuddy", "xiaohuanxiong", "traework", "qwenwork"}), "", 0)
+        cfg = RouteConfig(True, frozenset({"workbuddy", "workbuddy"}),
+                          frozenset({"workbuddy", "workbuddy", "workbuddy", "workbuddy"}), "", 0)
         pool = filter_routes(ROUTES, "plain", {p for p, _ in ROUTES}, config=cfg)
         self.assertEqual({p for p, _ in pool}, {p for p, _ in ROUTES})
 
     def test_logged_filter(self):
-        cfg = RouteConfig(True, frozenset({"workbuddy", "xiaohuanxiong"}),
-                          frozenset({"workbuddy", "xiaohuanxiong", "traework", "qwenwork"}), "", 0)
-        pool = filter_routes(ROUTES, "plain", {"workbuddy", "traework"}, config=cfg)
-        self.assertEqual({p for p, _ in pool}, {"workbuddy", "traework"})
+        cfg = RouteConfig(True, frozenset({"workbuddy", "workbuddy"}),
+                          frozenset({"workbuddy", "workbuddy", "workbuddy", "workbuddy"}), "", 0)
+        pool = filter_routes(ROUTES, "plain", {"workbuddy", "workbuddy"}, config=cfg)
+        self.assertEqual({p for p, _ in pool}, {"workbuddy", "workbuddy"})
 
 
 class StickyTests(unittest.TestCase):
@@ -57,7 +57,7 @@ class StickyTests(unittest.TestCase):
         p2 = r2.pick("s1", None)
         self.assertEqual(p1, r1.pick("s1", None))
         self.assertEqual(p2, r2.pick("s1", None))
-        self.assertIn(p2[0], ("workbuddy", "xiaohuanxiong"))
+        self.assertIn(p2[0], ("workbuddy", "workbuddy"))
 
 
 class MiscTests(unittest.TestCase):
@@ -66,7 +66,7 @@ class MiscTests(unittest.TestCase):
         self.assertFalse(should_migrate({"error": {"message": "invalid api key"}}))
 
     def test_transient_upstream_error_migrates(self):
-        # 小浣熊 500/超时是暂时故障，必须换渠道，否则客户端对话直接中断。
+        # 上游 500/超时是暂时故障，必须换号重试，否则客户端对话直接中断。
         for msg in ("HTTP 500 upstream error", "bad gateway 502", "timed out",
                     "connection reset", "upstream_error"):
             self.assertTrue(should_migrate({"error": {"type": "upstream_error", "message": msg}}), msg)

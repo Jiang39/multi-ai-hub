@@ -329,18 +329,7 @@ def sync_client_session() -> dict[str, Any]:
 
 
 def sync_all(svc: Any) -> dict[str, Any]:
-    """全平台纳管：WorkBuddy 做池+签到同步，其余平台报告当前账号。"""
+    """纳管 WorkBuddy 账号：写网关池 + bind 签到快照。"""
     report = sync_workbuddy()
-    platforms: dict[str, list[str]] = {}
-    for platform, adapter in svc.adapters.items():
-        if platform == "workbuddy":
-            continue
-        try:
-            accts = adapter.discover_accounts()
-            platforms[platform] = [f"{a.uid[:12]}({a.label})" for a in accts]
-        except Exception as e:
-            platforms[platform] = [f"发现失败:{str(e)[:60]}"]
-    report["platforms"] = platforms
-    report["note"] = ("其它平台登录态即当前账号，网关/面板自动识别；"
-                      "签到由 hub.py checkin 统一调度。")
+    report["note"] = "签到由 hub.py checkin 统一调度。"
     return report

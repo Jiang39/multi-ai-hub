@@ -109,9 +109,10 @@ def _capability(key: str, default: frozenset[str]) -> frozenset[str]:
     return default
 
 
-DEFAULT_TOOL_CAPABLE = frozenset({"workbuddy", "xiaohuanxiong"})
-DEFAULT_PLAIN_CAPABLE = frozenset({"workbuddy", "xiaohuanxiong", "traework", "qwenwork"})
-NATIVE_SSE = frozenset({"workbuddy"})                          # 只有 WorkBuddy 原生返回 Anthropic SSE
+# 本项目只保留 WorkBuddy 一条渠道；能力池保留结构以便配置驱动，但默认只有它。
+DEFAULT_TOOL_CAPABLE = frozenset({"workbuddy"})
+DEFAULT_PLAIN_CAPABLE = frozenset({"workbuddy"})
+NATIVE_SSE = frozenset({"workbuddy"})
 
 
 class RouteConfig:
@@ -518,7 +519,7 @@ def request_features(payload: dict[str, Any]) -> str:
 
 
 def has_large_image(payload: dict[str, Any], threshold: int = 2 * 1024 * 1024) -> bool:
-    """是否存在大 base64 图片。参考 Trae2api-cn：大图片失败不 fallback，避免重复传大 payload。"""
+    """是否存在大 base64 图片。大图片失败不 fallback，避免重复传大 payload。"""
     for m in payload.get("messages") or []:
         if not isinstance(m, dict):
             continue
@@ -566,7 +567,7 @@ def filter_routes(routes: list[tuple[str, str]], feature: str,
 
 
 def should_migrate(result: dict[str, Any]) -> bool:
-    """是否应该迁移到其它平台。
+    """失败后是否应该迁移到下一个渠道。
 
     委托 `classify_error`：只有 EDGE（限流/排队/上游瞬时故障）才换渠道；
     ACCOUNT/REQUEST/UNKNOWN 都停在原渠道，与旧行为保持一致。

@@ -35,7 +35,7 @@ def money(value: Any) -> float:
 class Account:
     """一个平台账号在统一层里的身份。uid 是平台内唯一 id（不是令牌）。"""
 
-    platform: str                 # qwenwork | xiaohuanxiong | traework | workbuddy
+    platform: str                 # workbuddy
     uid: str                      # 平台内唯一 id，用于别名 key / 限流矩阵行
     label: str = ""               # 默认展示名（平台昵称或脱敏标识）
     uin: str = ""                 # 平台展示用的账号标识（可选）
