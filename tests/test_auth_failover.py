@@ -212,6 +212,155 @@ class AuthFailOverTests(unittest.TestCase):
         # 429 只能进模型级，不能进账号级
         pool.mark_limited.assert_not_called()
 
+    def test_403_restricted_switches_account_and_cools_down(self):
+        """账号级风控 403/11140 必须换号，并把被限制账号打上冷却。
+
+        回归：此前 403 不在重试白名单里，日志出现「失败 HTTP 403，放弃」，
+        即使还有健康账号也不再尝试。
+        """
+        bad, good = _cred("bad"), _cred("good")
+        cfg = {"stickyRouting": False, "modelFallback": False,
+               "retryOnRateLimit": True, "rateLimitCooldownMs": 60_000,
+               "authFailureCooldownMs": 300_000}
+        seen: list[str] = []
+        restricted = ('{"code":11140,"msg":"request illegal","displayMsg":'
+                      '{"en":"Your account has been restricted due to unusual activity"}}')
+
+        def fake_forward(cfg_, cred, token, body):
+            seen.append(cred.uid)
+            if cred.uid == "bad":
+                return 403, restricted
+            return 200, "ok-sse"
+
+        pool = mock.MagicMock()
+        pool.credentials = [bad, good]
+        pool.pick.side_effect = lambda preferred, key, model=None: bad if len(seen) == 0 else good
+        pool.token_for.side_effect = lambda c: c.access_token
+        pool.label.side_effect = lambda c: c.nickname
+
+        req = {"messages": [{"role": "user", "content": "hi"}], "model": "m"}
+        with mock.patch.object(wn, "POOL", pool), \
+             mock.patch.object(wn, "_load_cfg", return_value=cfg), \
+             mock.patch.object(wn, "forward_chat", side_effect=fake_forward), \
+             mock.patch.object(wn, "model_candidates", return_value=["m"]), \
+             mock.patch.object(wn, "build_upstream_body", return_value={}), \
+             mock.patch.object(wn, "_serve_success",
+                               side_effect=lambda res, model, req_, stream, meta: (200, res, stream, meta)), \
+             mock.patch.object(wn, "_log"), \
+             mock.patch.object(wn.MODEL_COOLDOWNS, "clear"), \
+             mock.patch.object(wn.MODEL_COOLDOWNS, "limited", return_value=0), \
+             mock.patch.object(wn.MODEL_COOLDOWNS, "mark"):
+            status, _, _, meta = wn.handle_messages(req)
+
+        self.assertEqual(status, 200)
+        self.assertEqual(meta["account"], "good")
+        self.assertEqual(seen, ["bad", "good"])
+        pool.mark_limited.assert_called()
+        self.assertIn(("bad",), [c.args for c in pool.mark_limited.call_args_list])
+
+    def test_403_after_429_cools_the_real_403_account(self):
+        """429 换号后收到 403：必须冷却真正返回 403 的账号，不是最初 429 的号。"""
+        a, b, c = _cred("a"), _cred("b"), _cred("c")
+        cfg = {"stickyRouting": False, "modelFallback": False,
+               "retryOnRateLimit": True, "rateLimitCooldownMs": 60_000,
+               "authFailureCooldownMs": 300_000}
+        seen: list[str] = []
+        restricted = '{"code":11140,"msg":"request illegal, restricted"}'
+
+        def fake_forward(cfg_, cred, token, body):
+            seen.append(cred.uid)
+            if cred.uid == "a":
+                return 429, "限流"
+            if cred.uid == "b":
+                return 403, restricted
+            return 200, "ok-sse"
+
+        pool = mock.MagicMock()
+        pool.credentials = [a, b, c]
+        # 首次选 a（429）；429 循环换到 b（403）；403 分支换到 c（200）
+        def fake_pick(preferred, key, model=None):
+            if "a" not in seen:
+                return a
+            if "b" not in seen:
+                return b
+            return c
+        pool.pick.side_effect = fake_pick
+        pool.token_for.side_effect = lambda x: x.access_token
+        pool.label.side_effect = lambda x: x.nickname
+
+        req = {"messages": [{"role": "user", "content": "hi"}], "model": "m"}
+        with mock.patch.object(wn, "POOL", pool), \
+             mock.patch.object(wn, "_load_cfg", return_value=cfg), \
+             mock.patch.object(wn, "forward_chat", side_effect=fake_forward), \
+             mock.patch.object(wn, "model_candidates", return_value=["m"]), \
+             mock.patch.object(wn, "build_upstream_body", return_value={}), \
+             mock.patch.object(wn, "_serve_success",
+                               side_effect=lambda res, model, req_, stream, meta: (200, res, stream, meta)), \
+             mock.patch.object(wn, "_log"), \
+             mock.patch.object(wn.MODEL_COOLDOWNS, "clear"), \
+             mock.patch.object(wn.MODEL_COOLDOWNS, "limited", return_value=0), \
+             mock.patch.object(wn.MODEL_COOLDOWNS, "mark"):
+            status, _, _, meta = wn.handle_messages(req)
+
+        self.assertEqual(status, 200)
+        self.assertEqual(meta["account"], "c")
+        self.assertEqual(seen, ["a", "b", "c"], "必须依次经历 a(429)→b(403)→c(200)")
+        cooled = {call.args[0] for call in pool.mark_limited.call_args_list}
+        self.assertIn("b", cooled, "真正返回 403 的账号 b 必须被冷却")
+        # a 只是 429（模型级），不应被误标账号级冷却
+        self.assertEqual(seen.count("a"), 1, "不能因为 403 分支重置而重试回 429 的账号 a")
+
+    def test_401_failover_to_403_cools_the_403_account(self):
+        """401 换号后拿到 403 风控：必须冷却真正返回 403 的账号，不能被 401 循环吞掉。"""
+        a, b, c = _cred("a"), _cred("b"), _cred("c")
+        cfg = {"stickyRouting": False, "modelFallback": False,
+               "retryOnRateLimit": True, "rateLimitCooldownMs": 60_000,
+               "authFailureCooldownMs": 300_000}
+        seen: list[str] = []
+        restricted = '{"code":11140,"msg":"request illegal, restricted"}'
+
+        def fake_forward(cfg_, cred, token, body):
+            seen.append(cred.uid)
+            if cred.uid == "a":
+                return 401, "unauthorized"
+            if cred.uid == "b":
+                return 403, restricted
+            return 200, "ok-sse"
+
+        pool = mock.MagicMock()
+        pool.credentials = [a, b, c]
+        def fake_pick(preferred, key, model=None):
+            if "a" not in seen:
+                return a
+            if "b" not in seen:
+                return b
+            return c
+        pool.pick.side_effect = fake_pick
+        pool.token_for.side_effect = lambda x: x.access_token
+        pool.label.side_effect = lambda x: x.nickname
+        pool.refresh.return_value = None  # a 刷新失败
+
+        req = {"messages": [{"role": "user", "content": "hi"}], "model": "m"}
+        with mock.patch.object(wn, "POOL", pool), \
+             mock.patch.object(wn, "_load_cfg", return_value=cfg), \
+             mock.patch.object(wn, "forward_chat", side_effect=fake_forward), \
+             mock.patch.object(wn, "model_candidates", return_value=["m"]), \
+             mock.patch.object(wn, "build_upstream_body", return_value={}), \
+             mock.patch.object(wn, "_serve_success",
+                               side_effect=lambda res, model, req_, stream, meta: (200, res, stream, meta)), \
+             mock.patch.object(wn, "_log"), \
+             mock.patch.object(wn.MODEL_COOLDOWNS, "clear"), \
+             mock.patch.object(wn.MODEL_COOLDOWNS, "limited", return_value=0), \
+             mock.patch.object(wn.MODEL_COOLDOWNS, "mark"):
+            status, _, _, meta = wn.handle_messages(req)
+
+        self.assertEqual(status, 200)
+        self.assertEqual(meta["account"], "c")
+        self.assertEqual(seen, ["a", "b", "c"], "必须依次 a(401)→b(403)→c(200)")
+        cooled = {call.args[0] for call in pool.mark_limited.call_args_list}
+        self.assertIn("a", cooled, "401 账号 a 应被冷却")
+        self.assertIn("b", cooled, "真正返回 403 的账号 b 必须被冷却")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -31,6 +31,9 @@ TZ_CN = timezone(timedelta(hours=8))
 # 网关 429 日志格式：历史行无箭头 `[ts]    model 失败 HTTP 429`，
 # 当前 chat_sync 行带箭头 `[ts] ← model 失败 HTTP 429`。两种都要认。
 FAIL_429_RE = re.compile(r"^\[(.*?)\]\s+(?:[←←]\s+)?(\S+)\s+失败 HTTP 429")
+# 换号重试时打的另一类 429：`[ts]    账号 限流(429)，换 X 重试`。
+# 这行不带模型名，只能归到最近一次 → 请求记录的模型（调用方维护 cur/cur_model）。
+SWITCH_429_RE = re.compile(r"^\[(.*?)\]\s+\S+\s+限流\(429\)，换\s+\S+\s+重试")
 
 # 迁移后的路径变量（函数体里引用旧常量名的地方统一在这里兜底）
 BASE_DIR = ROOT
@@ -143,10 +146,17 @@ def signin_names() -> dict[str, str]:
 
 
 def collect() -> list[dict]:
+    # 有界并发查余额：串行逐个查 12 个号要 ~5s，面板首次刷新体验很差。
+    # 8 路让 12 个号分两批完成（~0.8s）；余额是轻量只读接口，与触发过风控的
+    # 高频大 token chat 请求不同，8 路瞬时密度可控。executor.map 保序，
+    # 返回值顺序与 load_accounts() 一致，面板排序不受影响。
+    from concurrent.futures import ThreadPoolExecutor
     names = signin_names()
+    accounts = load_accounts()
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        infos = list(pool.map(fetch_credits, accounts))
     rows = []
-    for account in load_accounts():
-        info = fetch_credits(account)
+    for account, info in zip(accounts, infos):
         label = names.get(account["uid"], "") or account["nickname"] or account["uin"] or account["uid"][:8]
         rows.append(
             {
@@ -159,6 +169,46 @@ def collect() -> list[dict]:
             }
         )
     return rows
+
+
+# 选号用的余额快照：collect() 每次查 12 个号约 1s，不能每次 pick 都调。
+# 60s TTL 缓存，失败项记 None（未知），不惩罚也不参与加权。
+_BALANCE_CACHE: dict[str, float | None] = {}
+_BALANCE_AT = 0.0  # >0 表示至少加载过一次；空结果也要按 TTL 缓存，避免全失败时每次重查
+_BALANCE_TTL = 60.0
+_BALANCE_LOCK = __import__("threading").Lock()
+_BALANCE_FETCHING = False  # 单飞：缓存过期时只让一个线程执行 collect()
+
+
+def credits_by_uid() -> dict[str, float | None]:
+    """返回 uid -> 剩余积分（查询失败为 None）。供网关选号加权，60s 缓存。"""
+    global _BALANCE_CACHE, _BALANCE_AT, _BALANCE_FETCHING
+    now = time.monotonic()
+    with _BALANCE_LOCK:
+        if _BALANCE_AT > 0 and now - _BALANCE_AT < _BALANCE_TTL:
+            return dict(_BALANCE_CACHE)
+        if _BALANCE_FETCHING:
+            # 另一个线程正在查：不持锁等待，直接返回现有缓存（可能为空）。
+            # 空缓存时调用方 weight() 给保底权重，等价于余额未知，不会误伤。
+            return dict(_BALANCE_CACHE)
+        _BALANCE_FETCHING = True
+
+    # 网络 I/O 放在锁外：持锁 collect() 会在缓存过期瞬间阻塞所有并发 pick。
+    try:
+        out: dict[str, float | None] = {}
+        try:
+            for r in collect():
+                uid = str(r.get("uidFull") or "")
+                if uid:
+                    out[uid] = float(r["remain"]) if r.get("ok") and isinstance(r.get("remain"), (int, float)) else None
+        except Exception:
+            out = {}
+        with _BALANCE_LOCK:
+            _BALANCE_CACHE, _BALANCE_AT = out, time.monotonic()
+            return dict(out)
+    finally:
+        with _BALANCE_LOCK:
+            _BALANCE_FETCHING = False
 
 
 def usage_stats() -> dict:
@@ -370,7 +420,11 @@ def model_usage() -> dict:
                 mm = mslot(cur_model)
                 mm["req"] += 1
                 continue
-            if cur_model and "失败 HTTP 429" in line and cur_acct:
+            # 两类 429 都要计：直接的「失败 HTTP 429」和换号重试的「限流(429)，换 X 重试」。
+            # 后者不带模型名，归到最近一次 → 请求记录的 cur_model。
+            is_429 = (cur_model and cur_acct and "失败 HTTP 429" in line) or \
+                     (cur_model and SWITCH_429_RE.match(line))
+            if is_429:
                 if "deepseek" in cur_model:
                     s = slot(cur_acct)
                     s["rate429"] += 1
@@ -535,6 +589,13 @@ def model_usage() -> dict:
                 fs = fslot(model)
                 fs["rate429"] += 1
                 fs["last429"] = m.group(1)[:19]
+                continue
+            # 换号重试的 429 不带模型名，归到最近一次 → 记录的模型。
+            sm = SWITCH_429_RE.match(line)
+            if sm and cur:
+                fs = fslot(cur)
+                fs["rate429"] += 1
+                fs["last429"] = sm.group(1)[:19]
                 continue
             m = ok2_re.match(line)
             if m:

@@ -23,6 +23,21 @@ SALT_FILE = ROOT / "data" / "session-salt.json"
 _LOG_LOCK = threading.Lock()
 
 
+def is_device_blob(value: str) -> bool:
+    """判断 user_id 是否是设备信息 JSON/类 JSON（而非稳定会话 ID）。
+
+    Claude Code / cc-switch 实测把 user_id 设成含 device_id 的设备 JSON，
+    每个请求都相同——若拿它当会话键，所有请求会 hash 到同一个账号，
+    造成「穷号被打爆、富号闲置」。这类值必须跳过，由调用方回退到消息锚点。
+    """
+    s = value.strip()
+    if not s:
+        return True
+    if s[0] in ("{", "["):
+        return True
+    return "device_id" in s or "deviceId" in s or '"' in s
+
+
 def _salt_config() -> tuple[bool, str]:
     """读取 salt 持久化配置：返回 (persist, file_path_override)。
 
@@ -224,10 +239,14 @@ _TRANSIENT_HINTS = ("500", "502", "503", "504", "5xx", "timeout", "timed out", "
                     "connect", "unavailable", "bad gateway", "upstream_error",
                     "temporarily", "try again")
 
-# 账号级鉴权失效：换渠道也救不了，需重新登录
+# 账号级鉴权失效/风控：换渠道也救不了，需重新登录或等风控解除。
+# 11140（"account has been restricted due to unusual activity"）是上游账号级风控，
+# 归 ACCOUNT 才不会被当成 REQUEST 直接放走。只认独特子串：裸 "request illegal" /
+# "restricted" 太宽，会把 400 参数错误误判为账号级、进而罚健康账号。
 _ACCOUNT_HINTS = ("invalid api key", "unauthorized", "401", "session revoked",
                   "invalid_grant", "登录态失效", "登录态已失效", "authentication_error",
-                  "unknown account")
+                  "unknown account", "11140", "unusual activity",
+                  "account has been restricted", "账号受限", "账号异常")
 
 # 请求级错误：参数/内容问题，换渠道无意义
 _REQUEST_HINTS = ("invalid_request", "403", "413", "422", "sensitive", "content moderation",
@@ -262,7 +281,8 @@ def classify_error(result: dict[str, Any], status: int | str | None = None,
     except (TypeError, ValueError):
         code = None
 
-    if code == 401 or any(h in text for h in _ACCOUNT_HINTS):
+    # 11140 是上游账号级风控码（request illegal / restricted），必须先于 403 REQUEST 判断。
+    if code == 401 or code == 11140 or any(h in text for h in _ACCOUNT_HINTS):
         return ErrorClass.ACCOUNT
     if code in (400, 403, 413, 422) or any(h in text for h in _REQUEST_HINTS):
         return ErrorClass.REQUEST
@@ -393,11 +413,17 @@ def session_hash(payload: dict[str, Any], header_session: str | None = None) -> 
     if not key:
         meta = payload.get("metadata")
         if isinstance(meta, dict):
-            for k in ("conversation_id", "conversationId", "user_id"):
+            # user_id 若是设备信息 JSON（cc-switch/Claude Code 实测），不能当会话键，
+            # 否则所有请求 hash 到同一账号。优先真正的会话 ID，跳过设备 blob。
+            for k in ("conversation_id", "conversationId"):
                 v = meta.get(k)
                 if isinstance(v, str) and v.strip():
                     key = "meta:" + v.strip()
                     break
+            if not key:
+                uid = meta.get("user_id")
+                if isinstance(uid, str) and uid.strip() and not is_device_blob(uid):
+                    key = "meta:" + uid.strip()
     if not key:
         anchor = _first_user_text(payload.get("messages"))
         key = "anchor:" + anchor if anchor else "anon:" + __import__("uuid").uuid4().hex
@@ -485,8 +511,20 @@ def affinity_keys(payload: dict[str, Any], header_session: str | None = None) ->
     if header_session:
         return [primary]
     meta = payload.get("metadata")
-    if isinstance(meta, dict) and any(isinstance(meta.get(k), str) and meta.get(k, "").strip()
-                                      for k in ("conversation_id", "conversationId", "user_id")):
+    # 稳定 ID 才能只用主键；设备 blob 形式的 user_id 不是稳定 ID（与 session_hash
+    # 判定保持一致），应继续走下面的前缀键逻辑，话题变化时才能复用会话亲和。
+    stable_id = False
+    if isinstance(meta, dict):
+        for k in ("conversation_id", "conversationId"):
+            v = meta.get(k)
+            if isinstance(v, str) and v.strip():
+                stable_id = True
+                break
+        if not stable_id:
+            uid = meta.get("user_id")
+            if isinstance(uid, str) and uid.strip() and not is_device_blob(uid):
+                stable_id = True
+    if stable_id:
         return [primary]
     texts = _user_texts(payload.get("messages"))
     if not texts:

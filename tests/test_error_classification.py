@@ -17,6 +17,11 @@ class ClassifyTests(unittest.TestCase):
             ({"error": {"type": "invalid_request", "message": "bad param"}}, None, "", ErrorClass.REQUEST),
             ({}, 400, "invalid_request: content moderation", ErrorClass.REQUEST),
             ({}, 403, "forbidden", ErrorClass.REQUEST),
+            # 上游账号风控 11140/restricted 是账号级，不能被 403 归成 REQUEST 直接放走
+            ({"error": {"type": "error", "code": 11140,
+                        "message": "request illegal: Your account has been restricted due to unusual activity"}},
+             None, "", ErrorClass.ACCOUNT),
+            ({}, 403, "code 11140 request illegal, account restricted", ErrorClass.ACCOUNT),
             ({}, 413, "body too large", ErrorClass.REQUEST),
             ({}, 422, "unprocessable", ErrorClass.REQUEST),
             ({}, 429, "rate limit", ErrorClass.EDGE),
@@ -29,6 +34,19 @@ class ClassifyTests(unittest.TestCase):
         for result, status, message, want in cases:
             with self.subTest(result=result, status=status, message=message):
                 self.assertEqual(classify_error(result, status=status, message=message), want)
+
+    def test_bare_request_illegal_is_not_account_class(self):
+        """裸 'request illegal' 子串太宽，400 参数错误不能被误判为账号级。
+
+        误判为 ACCOUNT 会绕过 service.py 的 REQUEST 守卫，罚到健康账号。
+        """
+        self.assertEqual(classify_error({}, status=400, message="request illegal: invalid parameter"),
+                         ErrorClass.REQUEST)
+        self.assertEqual(classify_error({}, status=422, message="request illegal: missing field"),
+                         ErrorClass.REQUEST)
+        # 真正的风控（11140 / unusual activity）仍须是 ACCOUNT
+        self.assertEqual(classify_error({}, status=403, message="Your account has been restricted due to unusual activity"),
+                         ErrorClass.ACCOUNT)
 
     def test_should_migrate_parity(self):
         """重构后 should_migrate 只认 EDGE，旧断言必须保持。"""

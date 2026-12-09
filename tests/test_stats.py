@@ -70,6 +70,40 @@ class Fail429PatternTests(unittest.TestCase):
             self.assertIsNotNone(m, line)
             self.assertIn(m.group(2), ("deepseek-v4.1-flash", "hy4flash-free"))
 
+    def test_switch_429_pattern(self):
+        """换号重试打的「限流(429)，换 X 重试」也是 429，必须识别。"""
+        from core.workbuddy_data import SWITCH_429_RE
+        lines = [
+            "[2026-12-05T14:03:10.638Z]    四号 限流(429)，换 紫色卫衣派大星 重试",
+            "[2026-12-05T17:14:49.704Z]    紫色卫衣派大星 限流(429)，换 星期五 重试",
+        ]
+        for line in lines:
+            self.assertIsNotNone(SWITCH_429_RE.match(line), line)
+
+    def test_switch_429_counted_in_model_matrix(self):
+        """换号 429 不带模型名，须归到最近 → 请求的模型并计入 rate429。"""
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "pool").mkdir()
+            (root / "pool" / "pool-a.info").write_text(json.dumps({
+                "account": {"uid": "uid-a", "nickname": "A", "uin": ""},
+                "auth": {"accessToken": "t"},
+            }), encoding="utf-8")
+            (root / "ratelimit.json").write_text("{}", encoding="utf-8")
+            (root / "gateway.log").write_text("\n".join([
+                "[2026-12-05T14:03:09.000Z] → 流式 model=hy4flash-free account=A",
+                "[2026-12-05T14:03:10.638Z]    A 限流(429)，换 B 重试",
+            ]), encoding="utf-8")
+            with patch.object(wd, "POOL_DIR", root), \
+                 patch.object(wd, "POOL_FILES_DIR", root / "pool"), \
+                 patch.object(wd, "RL_FILE", root / "ratelimit.json"), \
+                 patch.object(wd, "ACCOUNTS_FILE", root / "none.json"):
+                out = wd.model_usage()
+        hy4 = next(m for m in out["modelStatus"] if m["model"] == "hy4flash-free")
+        self.assertEqual(hy4["rate429"], 1)
+
 
 class ModelMatrixUidFallbackTests(unittest.TestCase):
     """设备授权新号没有 uin 时，限流矩阵必须用 uid 兜底展示。"""
@@ -198,6 +232,66 @@ class MoneyPrecisionTests(unittest.TestCase):
             merged += Decimal(str(v))
         self.assertEqual(money(merged), 1654.65)
 
+
+
+class CollectConcurrentTests(unittest.TestCase):
+    """collect() 有界并发查余额，且保持账号顺序稳定。"""
+
+    def test_collect_is_concurrent_and_ordered(self):
+        import time
+        accounts = [
+            {"uid": f"uid-{i}", "uin": "", "nickname": f"N{i}", "source": "", "token": "t"}
+            for i in range(6)
+        ]
+
+        def fake_fetch(account):
+            # 每个账号固定 0.1s：串行需 ~0.6s，4 路并发需 ~0.2s
+            time.sleep(0.1)
+            return {"ok": True, "uid": account["uid"], "remain": 1}
+
+        with patch.object(wd, "load_accounts", return_value=accounts), \
+             patch.object(wd, "signin_names", return_value={}), \
+             patch.object(wd, "fetch_credits", side_effect=fake_fetch):
+            t0 = time.time()
+            rows = wd.collect()
+            dt = time.time() - t0
+
+        self.assertEqual([r["uidFull"] for r in rows], [a["uid"] for a in accounts])
+        # 并发应明显快于串行（0.6s），留余量避免 CI 抖动误判
+        self.assertLess(dt, 0.45, f"collect 未并发：{dt:.2f}s")
+
+
+class BalanceCacheTests(unittest.TestCase):
+    """credits_by_uid 缓存：空结果也要按 TTL 缓存，避免全失败时每次重查。"""
+
+    def test_empty_result_is_cached(self):
+        import time as _t
+        with patch.object(wd, "collect", return_value=[]) as coll:
+            # 重置缓存状态
+            wd._BALANCE_CACHE, wd._BALANCE_AT, wd._BALANCE_FETCHING = {}, 0.0, False
+            wd.credits_by_uid()
+            wd.credits_by_uid()
+            wd.credits_by_uid()
+            self.assertEqual(coll.call_count, 1,
+                             "余额全失败（空结果）也应缓存，不能每次 pick 都重查")
+        # 复原，避免影响其它测试
+        wd._BALANCE_CACHE, wd._BALANCE_AT, wd._BALANCE_FETCHING = {}, 0.0, False
+
+    def test_network_io_not_under_lock(self):
+        """持锁 collect 会阻塞并发 pick；这里验证 collect 执行时锁未被持有。"""
+        import threading
+        observed = {}
+
+        def slow_collect():
+            observed["locked_in_collect"] = wd._BALANCE_LOCK.locked()
+            return []
+
+        with patch.object(wd, "collect", side_effect=slow_collect):
+            wd._BALANCE_CACHE, wd._BALANCE_AT, wd._BALANCE_FETCHING = {}, 0.0, False
+            wd.credits_by_uid()
+        self.assertFalse(observed.get("locked_in_collect"),
+                         "collect() 网络 I/O 不应在 _BALANCE_LOCK 临界区内")
+        wd._BALANCE_CACHE, wd._BALANCE_AT, wd._BALANCE_FETCHING = {}, 0.0, False
 
 
 if __name__ == "__main__":

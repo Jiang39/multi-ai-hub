@@ -204,17 +204,3 @@ class StreamIntegrityTests(unittest.TestCase):
             res = svc.run_checkin('fake')
             self.assertEqual(len(res), 1)
             self.assertEqual(log.call_count, 1)
-
-
-class FinishReasonTests(unittest.TestCase):
-    def test_usage_exposes_token_coverage(self):
-        """usage 必须带全平台 token 口径，消除非 WB 平台统计盲区。"""
-        from core.service import HubService
-        from core.adapter import load_registry
-        svc = HubService(load_registry())
-        u = svc.usage()
-        self.assertIn("token_today", u)
-        self.assertIn("calls", u["token_today"])
-        self.assertIn("in", u["token_today"])
-        self.assertIn("out", u["token_today"])
-        self.assertIn("credit", u["note"])

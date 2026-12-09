@@ -9,7 +9,6 @@ from __future__ import annotations
 import json
 import time
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
 from typing import Any
 
 from . import workbuddy_data as wd
@@ -149,12 +148,8 @@ class HubService:
         return {"today": money(by_day_dec.get(today, Decimal(0))),
                 "byDay": {k: money(v) for k, v in by_day_dec.items()}}
 
-    def today_usage(self) -> dict[str, Any]:
-        # 协议待补阶段没有网关日志，返回 0 而不是编造
-        return {"today": 0.0, "d7": 0.0, "d30": 0.0, "note": "用量统计待网关接入后启用"}
-
     def usage(self) -> dict[str, Any]:
-        """近 7/30 天消耗：WorkBuddy 网关日志，token 口径来自 route-log。"""
+        """近 7/30 天消耗与签到收益：WorkBuddy 网关日志。"""
         try:
             wb = wb_module()
             u = wb.usage_stats()
@@ -172,81 +167,16 @@ class HubService:
                                            - datetime.strptime(d, "%Y-%m-%d").date()).days < days),
                                  Decimal(0)))
 
-            # token 用量仅作参考展示，不换算成 credit。
-            pu = self.platform_usage().get("window", {}).get("today") or {}
-            token_today = {k: pu.get(k, 0) for k in ("calls", "in", "out")}
             return {
                 "today": money(merged.get(today, 0.0)),
                 "last7": window(7), "last30": window(30), "by_day": merged,
                 "gains_today": money(g.get("today", 0.0)), "gains_last7": g7,
                 "gains_last30": g30,
-                "token_today": token_today,
-                "note": "消耗 = WorkBuddy 网关日志；token 为 route-log 参考值，不换算 credit",
                 "ok": True,
             }
         except Exception as e:
             return {"today": 0.0, "last7": 0.0, "last30": 0.0,
                     "note": f"用量统计读取失败：{str(e)[:100]}", "ok": False}
-
-    def platform_usage(self) -> dict[str, Any]:
-        """从 route-log 聚合 token/credit 用量（本项目只有 WorkBuddy）。"""
-        from .auto_route import LOG_FILE
-        from decimal import Decimal
-        per: dict[str, dict[str, Any]] = {}
-        credit_acc: dict[str, Decimal] = {}
-        seen: set[tuple[Any, ...]] = set()
-        try:
-            for log_path in (LOG_FILE, Path(f"{LOG_FILE}.1"), Path(f"{LOG_FILE}.2")):
-                if not log_path.exists():
-                    continue
-                for line in log_path.read_text(encoding="utf-8", errors="replace").splitlines():
-                    try:
-                        r = json.loads(line)
-                    except ValueError:
-                        continue
-                    if not r.get("ok"):
-                        continue
-                    # 轮转临界点同一条可能出现在两份文件，按内容指纹去重。
-                    fingerprint = (r.get("ts"), r.get("session"), r.get("platform"),
-                                   r.get("model"), r.get("reason"))
-                    if fingerprint in seen:
-                        continue
-                    seen.add(fingerprint)
-                    p = r.get("platform") or "?"
-                    slot = per.setdefault(p, {"calls": 0, "in": 0, "out": 0, "credit": 0.0, "by_day": {}})
-                    slot["calls"] += 1
-                    tin = int(r.get("in") or 0)
-                    tout = int(r.get("out") or 0)
-                    slot["in"] += tin
-                    slot["out"] += tout
-                    credit_acc[p] = credit_acc.get(p, Decimal(0)) + Decimal(str(r.get("credit") or 0))
-                    day = str(r.get("ts") or "")[:10]
-                    if day:
-                        dslot = slot["by_day"].setdefault(day, {"calls": 0, "in": 0, "out": 0})
-                        dslot["calls"] += 1
-                        dslot["in"] += tin
-                        dslot["out"] += tout
-        except OSError:
-            pass
-        # 按今日/7天/30天汇总（UTC+8 本地日期）
-        today = datetime.now(TZ_CN).date()
-        windows = {"today": 1, "last7": 7, "last30": 30}
-        summary = {}
-        for label, days in windows.items():
-            agg = {"calls": 0, "in": 0, "out": 0}
-            for slot in per.values():
-                for day, d in slot.get("by_day", {}).items():
-                    try:
-                        delta = (today - datetime.strptime(day, "%Y-%m-%d").date()).days
-                    except ValueError:
-                        continue
-                    if 0 <= delta < days:
-                        for k in agg:
-                            agg[k] += d[k]
-            summary[label] = agg
-        for p, slot in per.items():
-            slot["credit"] = money(credit_acc.get(p, Decimal(0)))
-        return {"platforms": per, "window": summary, "ok": True}
 
     @staticmethod
     def _within(day: str, days: int) -> bool:

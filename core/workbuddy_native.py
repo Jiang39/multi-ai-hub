@@ -224,6 +224,9 @@ class AccountPool:
         self.refreshed: dict[str, str] = {}
         self.cursor = 0
         self.scanned_at = 0
+        # 低余额迁移记忆：{session_key: (uid, expire_ms)}。sticky 目标余额过低时
+        # 迁移到富号并记住，避免下一轮又被 hash 回穷号反复横跳。进程内、带 TTL。
+        self.balance_migrated: dict[str, tuple[str, int]] = {}
         self.lock = threading.RLock()
 
     def _scan(self, force: bool = False) -> None:
@@ -327,18 +330,70 @@ class AccountPool:
 
         429 只记模型级冷却，账号级 is_cooling 看不到它；不传 model 的话，
         换号会再次选中刚刚 429 的同一个账号。全部候选都不可用仍然 fail-open。
+
+        余额加权：开启 balanceWeightedPick 时，新会话/无会话按剩余积分加权选号，
+        余额越低被选概率越小；sticky 命中的账号若低于 lowBalanceThreshold，
+        视为不宜继续承载，改从余额达标的候选里加权选，避免高频会话把穷号打爆。
+        余额未知（查询失败）给保底权重，查询异常时整体降级为原轮询行为。
         """
+        cfg = _load_cfg()
+        # 余额查询放在 POOL.lock 外：collect 可能耗时 ~1s，持锁会阻塞所有请求。
+        bal = None
+        if cfg.get("balanceWeightedPick", True):
+            try:
+                from . import workbuddy_data as wd
+                bal = wd.credits_by_uid()
+            except Exception:
+                bal = None
+        try:
+            _raw_threshold = cfg.get("lowBalanceThreshold")
+            threshold = 200.0 if _raw_threshold is None else float(_raw_threshold)
+        except (TypeError, ValueError):
+            threshold = 200.0
+
         def blocked(c: Credential) -> bool:
             if self.is_cooling(c.uid):
                 return True
             return bool(model) and bool(MODEL_COOLDOWNS.limited(c.uin or c.uid, model or ""))
+
+        # 权重下限：取当前候选里最高余额的 5%，避免穷号/未知余额号被完全饿死
+        # （纯线性加权下 3000 vs 1 会让穷号 3000 次才轮到 1 次，等于不用）。
+        max_bal = 0.0
+        if bal:
+            max_bal = max((v for v in bal.values() if isinstance(v, (int, float))), default=0.0)
+        min_w = max(1, int(max_bal * 0.05))
+
+        def weight(c: Credential) -> int:
+            if bal is None:
+                return 1
+            v = bal.get(c.uid)
+            if v is None:
+                return min_w  # 余额未知：保底权重，不歧视也不优待
+            return max(int(v), min_w)
+
+        def weighted_choice(cands: list[Credential]) -> Credential:
+            if bal is None or not cands:
+                return cands[0] if cands else None
+            total = sum(weight(c) for c in cands)
+            r = secrets.randbelow(total) if total > 0 else 0
+            acc = 0
+            for c in cands:
+                acc += weight(c)
+                if r < acc:
+                    return c
+            return cands[-1]
+
+        def low(c: Credential) -> bool:
+            if bal is None:
+                return False
+            v = bal.get(c.uid)
+            return v is not None and v < threshold
 
         with self.lock:
             self._scan()
             lst = self.credentials
             if not lst:
                 return None
-            cfg = _load_cfg()
             if preferred:
                 needle = preferred.strip().lower()
                 for c in lst:
@@ -346,20 +401,43 @@ class AccountPool:
                         return c
             if cfg.get("stickyRouting") and session_key:
                 want = lst[int.from_bytes(hashlib.sha256(session_key.encode()).digest()[:8], "big") % len(lst)]
-                if not blocked(want):
+                # 迁移记忆优先：之前因低余额从 want 迁走的会话，继续用同一个富号，
+                # 否则下一轮 hash 又回穷号，来回横跳会破坏多轮上下文。
+                memo = self.balance_migrated.get(session_key)
+                if memo and now_ms() < memo[1]:
+                    saved = next((c for c in lst if c.uid == memo[0]), None)
+                    # 复查余额：迁移到的富号被本会话消耗到阈值以下后必须重新迁走，
+                    # 否则记忆反而把会话钉在穷号上，余额保护彻底失效。
+                    if saved and not blocked(saved) and not low(saved):
+                        return saved
+                    self.balance_migrated.pop(session_key, None)
+                if not blocked(want) and not low(want):
                     return want
-                start = lst.index(want)
-                for i in range(1, len(lst)):
-                    cand = lst[(start + i) % len(lst)]
+                # sticky 目标冷却或余额过低：从其余可用且余额达标的候选里加权选。
+                fresh = [c for c in lst if not blocked(c) and not low(c)]
+                if fresh:
+                    picked = weighted_choice(fresh)
+                    if len(self.balance_migrated) > 5000:  # 上限防止无限增长
+                        oldest = min(self.balance_migrated, key=lambda k: self.balance_migrated[k][1])
+                        self.balance_migrated.pop(oldest, None)
+                    self.balance_migrated[session_key] = (picked.uid, now_ms() + 2 * 3600_000)
+                    return picked
+                # 没有达标候选：从全部未冷却账号里选「相对最富」的，而不是
+                # hash 后第一个——所有号都低余额时，也应优先用剩余最多的号。
+                usable = [c for c in lst if not blocked(c)]
+                if usable:
+                    return max(usable, key=lambda c: (bal or {}).get(c.uid) or 0)
+                return want  # 全部冷却才 fail-open
+            # 无会话：按余额加权（bal 不可用时保持原 cursor 轮询）。
+            if bal is None:
+                for _ in range(len(lst)):
+                    cand = lst[self.cursor % len(lst)]
+                    self.cursor = (self.cursor + 1) % len(lst)
                     if not blocked(cand):
                         return cand
-                return want
-            for _ in range(len(lst)):
-                cand = lst[self.cursor % len(lst)]
-                self.cursor = (self.cursor + 1) % len(lst)
-                if not blocked(cand):
-                    return cand
-            return lst[self.cursor % len(lst)]
+                return lst[self.cursor % len(lst)]
+            fresh = [c for c in lst if not blocked(c)]
+            return weighted_choice(fresh) if fresh else lst[self.cursor % len(lst)]
 
     @staticmethod
     def label(c: Credential) -> str:
@@ -680,8 +758,19 @@ def build_upstream_body(req: dict[str, Any], cfg: dict[str, Any], model: str) ->
 
 def session_key(req: dict[str, Any]) -> str | None:
     meta = req.get("metadata")
-    if isinstance(meta, dict) and isinstance(meta.get("user_id"), str) and meta["user_id"].strip():
-        return "uid:" + meta["user_id"].strip()
+    if isinstance(meta, dict):
+        # 优先真正的会话 ID（conversation_id）；user_id 只在它是简单稳定标识时可用。
+        # Claude Code / cc-switch 实测把 user_id 设成含 device_id 的 JSON 字符串，
+        # 每个请求都相同——若拿它当会话键，所有请求会 hash 到同一个账号，
+        # 造成「穷号被打爆、富号闲置」。这种设备 JSON 必须跳过。
+        for k in ("conversation_id", "conversationId"):
+            v = meta.get(k)
+            if isinstance(v, str) and v.strip():
+                return "conv:" + v.strip()
+        from .auto_route import is_device_blob
+        uid = meta.get("user_id")
+        if isinstance(uid, str) and uid.strip() and not is_device_blob(uid):
+            return "uid:" + uid.strip()
     msgs = req.get("messages")
     first = msgs[0] if isinstance(msgs, list) and msgs else None
     if not isinstance(first, dict):
@@ -1027,6 +1116,18 @@ def _log(line: str) -> None:
     LOG_MANAGER.append(line)
 
 
+# 上游账号级风控响应：code 11140 / "account has been restricted due to unusual
+# activity"。区别于普通 403（内容审核/权限），这个必须换号并冷却。
+# 只认独特子串：裸 "request illegal"/"restricted" 太宽，会误判普通业务错误。
+_RESTRICTED_HINTS = ("11140", "unusual activity", "account has been restricted",
+                     "账号受限", "账号异常")
+
+
+def _is_account_restricted(message: Any) -> bool:
+    text = str(message or "").lower()
+    return any(h in text for h in _RESTRICTED_HINTS)
+
+
 def client_status(status: int) -> int:
     if status in (400, 401, 403, 404, 413, 422, 429):
         return status
@@ -1259,27 +1360,32 @@ def handle_messages(req: dict[str, Any], preferred: str | None = None
             if shape_key:
                 _strip_memory_put(shape_key, "fail")
 
+        # 换号相关分支（401/429/403）共用：cur=实际承载请求的账号，tried=已试过的账号。
+        # 三类分支可能先后发生（如 401 换号后拿到 403），必须共享状态。
+        cur = cred
+        tried = {cred.uid}
+
         if token_expired and status == 401:
             # 登录态失效且刷新失败：标记该账号冷却，改用其它账号重试，避免 sticky
             # 路由反复选中同一个失效账号导致一直报错。
             POOL.mark_limited(cred.uid, ms=int(cfg.get("authFailureCooldownMs") or 300_000))
             if not preferred:
-                tried_auth = {cred.uid}
-                cur = cred
-                while len(tried_auth) < max(len(POOL.credentials), 1):
+                # 只在仍是 401 时继续换号；拿到 403/429/200 就跳出，交给对应分支处理，
+                # 否则会吞掉换号后账号返回的 403 风控（不冷却、下次还选中）。
+                while status == 401 and len(tried) < max(len(POOL.credentials), 1):
                     nxt = POOL.pick(None, session_key(req), model=model)
-                    if not nxt or nxt.uid in tried_auth:
+                    if not nxt or nxt.uid in tried:
                         # 候选都试过或被冷却：退化为按 cursor 顺序找一个没试过的
                         nxt = None
                         for cand in POOL.credentials:
-                            if cand.uid not in tried_auth:
+                            if cand.uid not in tried:
                                 nxt = cand
                                 break
-                    if not nxt or nxt.uid in tried_auth:
+                    if not nxt or nxt.uid in tried:
                         break
                     _log(f"   {POOL.label(cur)} 登录态失效(401)，换 {POOL.label(nxt)} 重试")
                     cur = nxt
-                    tried_auth.add(nxt.uid)
+                    tried.add(nxt.uid)
                     attempt_start = now_ms()
                     status, res = forward_chat(cfg, cur, POOL.token_for(cur), body)
                     last_status, last_message = status, res if isinstance(res, str) else ""
@@ -1301,8 +1407,6 @@ def handle_messages(req: dict[str, Any], preferred: str | None = None
                             "message": "所有账号登录态均已失效且刷新失败，请在 WorkBuddy 桌面端重新登录"}}, False, meta
 
         if cfg.get("retryOnRateLimit") and status == 429 and not preferred:
-            tried = {cred.uid}
-            cur = cred
             # 换上来的账号也可能是登录态失效：只按 429 循环会立刻退出，
             # 把 401 当成最终错误返回（后续健康账号没被试过）。
             while status in (429, 401) and len(tried) < max(len(POOL.credentials), 1):
@@ -1348,6 +1452,33 @@ def handle_messages(req: dict[str, Any], preferred: str | None = None
             if status == 401:
                 return 401, {"type": "error", "error": {"type": "authentication_error",
                             "message": "所有账号登录态均已失效且刷新失败，请在 WorkBuddy 桌面端重新登录"}}, False, meta
+
+        # 账号级风控：HTTP 403 + 11140 (request illegal / restricted / unusual activity)。
+        # 上游因单号高频/异常活动临时限制该账号，换号有意义；必须给被限制账号打
+        # 账号级冷却，否则 sticky 下一轮又会选到它，反复 403。
+        # 注意：403 可能发生在第一次请求，也可能在 429 换号循环之后——此时 cur 是
+        # 实际返回 403 的账号、tried 已含所有试过的号，必须沿用，不能退回 cred。
+        if status == 403 and _is_account_restricted(last_message) and not preferred:
+            POOL.mark_limited(cur.uid, ms=int(cfg.get("authFailureCooldownMs") or 300_000))
+            while len(tried) < max(len(POOL.credentials), 1):
+                nxt = POOL.pick(None, session_key(req), model=model)
+                if not nxt or nxt.uid in tried:
+                    nxt = next((c for c in POOL.credentials if c.uid not in tried), None)
+                if not nxt or nxt.uid in tried:
+                    break
+                _log(f"   {POOL.label(cur)} 账号受限(403/11140)，换 {POOL.label(nxt)} 重试")
+                cur = nxt
+                tried.add(nxt.uid)
+                attempt_start = now_ms()
+                _st, res = forward_chat(cfg, cur, POOL.token_for(cur), body)
+                last_status, last_message = _st, res if isinstance(res, str) else ""
+                if last_status == 200:
+                    MODEL_COOLDOWNS.clear(cur.uin or cur.uid, model)
+                    meta.update(used_model=model, started=attempt_start, account=POOL.label(cur))
+                    return _serve_success(res, model, req, wants_stream, meta)
+                if last_status == 403 and _is_account_restricted(last_message):
+                    POOL.mark_limited(cur.uid, ms=int(cfg.get("authFailureCooldownMs") or 300_000))
+            status = last_status
 
         if not cfg.get("modelFallback") or status not in FALLBACK_STATUSES:
             _log(f"   {model} 失败 HTTP {status}，放弃")

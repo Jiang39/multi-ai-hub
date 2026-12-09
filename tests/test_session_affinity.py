@@ -139,5 +139,23 @@ class ReleaseSessionTests(unittest.TestCase):
             self.assertIn("k|(('workbuddy', 'm'),)", d)
 
 
+class AffinityDeviceBlobTests(unittest.TestCase):
+    """设备 blob 形式的 user_id 不应被 affinity_keys 当成稳定 ID。"""
+
+    def test_device_blob_user_id_uses_prefix_keys(self):
+        blob = '{"device_id":"8de8df12","platform":"win32"}'
+        payload = {"messages": [{"role": "user", "content": "first question"}],
+                   "metadata": {"user_id": blob}}
+        keys = ar.affinity_keys(payload)
+        # 有真实稳定 ID 时只有 1 个主键；设备 blob 应走前缀键，产生多个键
+        self.assertGreater(len(keys), 1, "设备 blob 不能当稳定 ID，应保留前缀亲和键")
+        self.assertTrue(all(isinstance(k, str) for k in keys))
+
+    def test_real_stable_id_still_single_key(self):
+        payload = {"messages": [{"role": "user", "content": "x"}],
+                   "metadata": {"conversation_id": "conv-abc"}}
+        self.assertEqual(len(ar.affinity_keys(payload)), 1)
+
+
 if __name__ == "__main__":
     unittest.main()

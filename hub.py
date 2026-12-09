@@ -653,6 +653,7 @@ PAGE = r"""<!DOCTYPE html>
 <header>
   <h1>多平台积分中心</h1>
   <div class="meta" id="meta">加载中…</div>
+  <button id="refresh-btn" onclick="manualRefresh()" style="background:#4f46e5;margin-right:8px">↻ 刷新余额</button>
   <button id="checkin-btn" onclick="manualCheckin()" style="background:#059669;margin-right:8px">✓ 手动签到</button>
   <button id="login-btn" onclick="loginStart()">＋ 登录新号</button>
 </header>
@@ -720,11 +721,8 @@ function renderCredits(data) {
   });
   const ok = rows.filter(r => r.ok && typeof r.remain === 'number' && isFinite(r.remain));
   const remain = ok.reduce((s,r)=>s+r.remain,0);
-  const withTotal = ok.filter(r=>typeof r.total==='number' && r.total>0);
-  const total = withTotal.reduce((s,r)=>s+r.total,0);
-  const used = total ? total - withTotal.reduce((s,r)=>s+r.remain,0) : 0;
   const u = data.usage || {};
-  document.getElementById('meta').textContent = '更新于 ' + data.at + ' · 自动刷新';
+  document.getElementById('meta').textContent = '更新于 ' + data.at + ' · 手动刷新';
   document.getElementById('kpis').innerHTML = [
     ['总剩余', ok.length ? fmt(remain) : '—', 'WorkBuddy 账号余额合计'],
   ].map(([label,value,sub]) => `<div class="kpi"><div class="kpi-label">${label}</div><div class="kpi-value">${value}</div><div class="kpi-sub">${sub}</div></div>`).join('');
@@ -764,7 +762,7 @@ function renderModelStatus(d) {
   const el = document.getElementById('model-status');
   const items = d.modelStatus || [];
   const credits = (CACHE.overview?.accounts) || [];
-  document.getElementById('status-meta').textContent = (d.note || '') + ' · 每 60 秒刷新';
+  document.getElementById('status-meta').textContent = (d.note || '') + ' · 手动刷新';
   if (!items.length) { el.innerHTML = '<div class="empty">暂无限流数据（网关无 429 记录时为空）</div>'; return; }
   el.innerHTML = '<div class="table-wrap"><table><thead><tr><th>模型</th><th>账号</th><th>状态</th><th class="num">剩余</th><th class="num">消耗</th></tr></thead><tbody>' +
     items.flatMap(s => {
@@ -894,8 +892,22 @@ async function load() {
   renderCredits(overview);
   renderModelStatus(models);
 }
+async function manualRefresh() {
+  const btn = document.getElementById('refresh-btn');
+  const meta = document.getElementById('meta');
+  if (btn.disabled) return;
+  btn.disabled = true; btn.textContent = '↻ 刷新中…';
+  meta.textContent = '正在查询各账号余额…';
+  try {
+    await load();  // renderCredits 会把 meta 写成「更新于 … · 手动刷新」
+    meta.textContent = '✓ 已刷新 · ' + (CACHE.overview?.at || '') + ' · 手动刷新';
+  } catch(e) {
+    meta.textContent = '刷新失败: ' + e;
+  } finally {
+    btn.disabled = false; btn.textContent = '↻ 刷新余额';
+  }
+}
 load().catch(e => { document.getElementById('meta').textContent = '加载失败: ' + e; });
-setInterval(load, 10000);
 </script>
 </body>
 </html>
@@ -971,7 +983,13 @@ class PanelHandler(LocalOnlyMixin, BaseHTTPRequestHandler):
         if getattr(self, "_request_id", ""):
             self.send_header("x-request-id", self._request_id)
         self.end_headers()
-        self.wfile.write(body)
+        # 客户端（浏览器/超时测试）可能在响应写完前断开，write 会抛
+        # ConnectionAbortedError/BrokenPipeError。这是正常现象，静默忽略，
+        # 否则线程抛异常并留下 ConnectionAbortedError 堆栈。
+        try:
+            self.wfile.write(body)
+        except (ConnectionAbortedError, ConnectionResetError, BrokenPipeError, OSError):
+            pass
 
     def do_GET(self) -> None:  # noqa: N802
         self._req_id()
@@ -988,7 +1006,10 @@ class PanelHandler(LocalOnlyMixin, BaseHTTPRequestHandler):
             self.send_header("content-type", "text/html; charset=utf-8")
             self.send_header("content-length", str(len(body)))
             self.end_headers()
-            self.wfile.write(body)
+            try:
+                self.wfile.write(body)
+            except (ConnectionAbortedError, ConnectionResetError, BrokenPipeError, OSError):
+                pass
         elif path == "/api/overview":
             self._json(self.svc.snapshot_credits())
         elif path == "/api/status":
@@ -1065,7 +1086,10 @@ class PanelHandler(LocalOnlyMixin, BaseHTTPRequestHandler):
         self.send_header("content-type", "text/plain; version=0.0.4; charset=utf-8")
         self.send_header("content-length", str(len(body)))
         self.end_headers()
-        self.wfile.write(body)
+        try:
+            self.wfile.write(body)
+        except (ConnectionAbortedError, ConnectionResetError, BrokenPipeError, OSError):
+            pass
 
     def do_POST(self) -> None:  # noqa: N802
         self._req_id()
@@ -1192,7 +1216,13 @@ class GatewayHandler(LocalOnlyMixin, BaseHTTPRequestHandler):
         if getattr(self, "_request_id", ""):
             self.send_header("x-request-id", self._request_id)
         self.end_headers()
-        self.wfile.write(body)
+        # 客户端（浏览器/超时测试）可能在响应写完前断开，write 会抛
+        # ConnectionAbortedError/BrokenPipeError。这是正常现象，静默忽略，
+        # 否则线程抛异常并留下 ConnectionAbortedError 堆栈。
+        try:
+            self.wfile.write(body)
+        except (ConnectionAbortedError, ConnectionResetError, BrokenPipeError, OSError):
+            pass
 
     def do_GET(self) -> None:  # noqa: N802
         self._req_id()
