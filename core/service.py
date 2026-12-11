@@ -65,6 +65,10 @@ class HubService:
 
     def snapshot_credits(self) -> dict[str, Any]:
         """聚合额度 + 签到今日入账 + 写每日快照。面板 /api/overview 用。"""
+        try:
+            per_acct = wb_module().per_account_today()
+        except Exception:
+            per_acct = {}
         rows: list[dict[str, Any]] = []
         for acct in self.accounts():
             adapter = self.adapters.get(acct.platform)
@@ -77,7 +81,11 @@ class HubService:
             except Exception as exc:
                 c = Credits(ok=False, error=safe_error(exc))
             # remain/total 为 None 时如实传 None（面板显示「—」），不填 0 冒充无余额
-            rows.append({**account_to_dict(acct), **credits_to_dict(c)})
+            row = {**account_to_dict(acct), **credits_to_dict(c)}
+            flow = per_acct.get(acct.label) or {}
+            row["gained_today"] = flow.get("gained", 0.0)
+            row["spent_today"] = flow.get("spent", 0.0)
+            rows.append(row)
 
         # 每日快照：key 用 platform:uid，不依赖展示名
         day = datetime.now(TZ_CN).strftime("%Y-%m-%d")

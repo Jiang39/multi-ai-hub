@@ -294,5 +294,91 @@ class BalanceCacheTests(unittest.TestCase):
         wd._BALANCE_CACHE, wd._BALANCE_AT, wd._BALANCE_FETCHING = {}, 0.0, False
 
 
+class PerAccountTodayTests(unittest.TestCase):
+    """单账号卡片今日 +/-：签到分取一次、礼物累加、消耗按 credit 归账号。"""
+
+    def setUp(self):
+        # per_account_today 有 30s 缓存，每个测试用不同 fixture，必须重置
+        wd._FLOW_CACHE, wd._FLOW_AT, wd._FLOW_FETCHING = {}, 0.0, False
+
+    def test_income_checkin_once_and_gifts_accumulate(self):
+        import json as _json
+        from datetime import datetime as _dt, timedelta, timezone
+        tz = timezone(timedelta(hours=8))
+        stamp = _dt.now(tz).strftime("%Y-%m-%d %H:%M:%S")
+        lines = [
+            f"[{stamp}] " + _json.dumps({"accounts": [
+                {"account": "A", "result": "CLAIMED",
+                 "report": "成功领取 100 积分（连续 1 天）；领旅行礼物 +10 积分"}]}),
+            f"[{stamp}] " + _json.dumps({"accounts": [
+                {"account": "A", "result": "ALREADY", "report": "今日已签过（今日 +100）"}]}),
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "pool").mkdir()
+            (root / "signin.log").write_text("\n".join(lines), encoding="utf-8")
+            (root / "gateway.log").write_text("", encoding="utf-8")
+            with patch.object(wd, "SIGNIN_LOG", root / "signin.log"), \
+                 patch.object(wd, "POOL_DIR", root), \
+                 patch.object(wd, "POOL_FILES_DIR", root / "pool"), \
+                 patch.multiple(wd, ACCOUNTS_FILE=root / "none.json"):
+                got = wd.per_account_today()
+        # 签到分只取一次 100，礼物 +10 累加，不应因 ALREADY 轮重复计 100
+        self.assertEqual(got["A"]["gained"], 110.0)
+
+    def test_spend_attributed_by_credit_and_nickname_mapping(self):
+        import json as _json
+        from datetime import datetime as _dt, timedelta, timezone
+        tz = timezone(timedelta(hours=8))
+        stamp = _dt.now(tz).strftime("%Y-%m-%dT%H:%M:%S")  # UTC 显示，+8h 后仍是今天
+        lines = [
+            f"[{stamp}] → 流式 model=deepseek account=wiki in=1 out=1 credit=0",
+            f"[{stamp}] ← deepseek account=wiki in=1 out=1 credit=0.75 100ms",
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "pool").mkdir()
+            (root / "gateway.log").write_text("\n".join(lines), encoding="utf-8")
+            (root / "signin.log").write_text("", encoding="utf-8")
+            # nickname=wiki -> uid=u1 -> 签到 label=新号
+            (root / "pool" / "pool-u1.info").write_text(_json.dumps({
+                "account": {"uid": "u1", "nickname": "wiki"}}), encoding="utf-8")
+            (root / "signin-accounts").mkdir()
+            (root / "signin-accounts" / "accounts.json").write_text(_json.dumps({
+                "accounts": [{"uid": "u1", "name": "新号"}]}), encoding="utf-8")
+            with patch.object(wd, "SIGNIN_LOG", root / "signin.log"), \
+                 patch.object(wd, "POOL_DIR", root), \
+                 patch.object(wd, "POOL_FILES_DIR", root / "pool"), \
+                 patch.object(wd, "ACCOUNTS_FILE", root / "signin-accounts" / "accounts.json"):
+                got = wd.per_account_today()
+        self.assertEqual(got["新号"]["spent"], 0.75)
+
+    def test_spend_uses_response_line_account_not_last_request(self):
+        """并发交错时 ← 行自带 account，不能记到最近的 → 行账号上。"""
+        import json as _json
+        from datetime import datetime as _dt, timedelta, timezone
+        tz = timezone(timedelta(hours=8))
+        stamp = _dt.now(tz).strftime("%Y-%m-%dT%H:%M:%S")
+        lines = [
+            f"[{stamp}] → 流式 model=m account=A in=1 out=1 credit=0",
+            f"[{stamp}] → 流式 model=m account=B in=1 out=1 credit=0",
+            # B 先返回，A 后返回：各自 ← 行带自己的 account=
+            f"[{stamp}] ← m account=B in=1 out=1 credit=2.00 100ms",
+            f"[{stamp}] ← m account=A in=1 out=1 credit=0.50 100ms",
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "pool").mkdir()
+            (root / "gateway.log").write_text("\n".join(lines), encoding="utf-8")
+            (root / "signin.log").write_text("", encoding="utf-8")
+            with patch.object(wd, "SIGNIN_LOG", root / "signin.log"), \
+                 patch.object(wd, "POOL_DIR", root), \
+                 patch.object(wd, "POOL_FILES_DIR", root / "pool"), \
+                 patch.multiple(wd, ACCOUNTS_FILE=root / "none.json"):
+                got = wd.per_account_today()
+        self.assertEqual(got["A"]["spent"], 0.5, "A 的消耗应来自自己的 ← 行")
+        self.assertEqual(got["B"]["spent"], 2.0, "B 的消耗应来自自己的 ← 行，不是最近的 →")
+
+
 if __name__ == "__main__":
     unittest.main()

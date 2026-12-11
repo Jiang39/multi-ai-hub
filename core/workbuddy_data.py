@@ -366,6 +366,151 @@ def signin_gains() -> dict:
     }
 
 
+# 面板单个账号卡片上的「今日 +/-」：按账号名（签到快照/网关日志都用昵称）聚合，
+# 与 signin_gains 的口径保持一致（签到分当日取一次，礼物/任务累加；消耗按 credit）。
+# 日志可能数 MB，30s TTL 缓存，避免每次刷新都重解析（用 (day, monotonic) 判过期）。
+_FLOW_CACHE: dict[str, dict[str, float]] = {}
+_FLOW_AT = 0.0
+_FLOW_TTL = 30.0
+_FLOW_LOCK = __import__("threading").Lock()
+_FLOW_FETCHING = False
+
+
+def per_account_today() -> dict[str, dict[str, float]]:
+    global _FLOW_CACHE, _FLOW_AT, _FLOW_FETCHING
+    today = datetime.now(TZ_CN).date().isoformat()
+    now = time.monotonic()
+    with _FLOW_LOCK:
+        if _FLOW_CACHE.get("__day") == today and now - _FLOW_AT < _FLOW_TTL:
+            return {k: dict(v) for k, v in _FLOW_CACHE.items() if k != "__day"}
+        if _FLOW_FETCHING:
+            return {k: dict(v) for k, v in _FLOW_CACHE.items() if k != "__day"}
+        _FLOW_FETCHING = True
+
+    try:
+        result = _per_account_today_uncached(today)
+        with _FLOW_LOCK:
+            _FLOW_CACHE = {"__day": today, **result}
+            _FLOW_AT = time.monotonic()
+            return dict(result)
+    finally:
+        with _FLOW_LOCK:
+            _FLOW_FETCHING = False
+
+
+def _per_account_today_uncached(today: str) -> dict[str, dict[str, float]]:
+    import re
+    from decimal import Decimal
+    out: dict[str, dict[str, Decimal]] = {}
+
+    def slot(name: str) -> dict[str, Decimal]:
+        return out.setdefault(name, {"checkin": Decimal(0), "extra": Decimal(0),
+                                     "spent": Decimal(0)})
+
+    # 账号名归一：网关日志用池 nickname、签到日志用 account 名或 uid 前缀，
+    # 统一映射到签到快照 label（如「新号」），让同一账号的收入和消耗落到同一 key。
+    nick_to_label: dict[str, str] = {}
+    uid_to_label = signin_names()
+    for p in POOL_FILES_DIR.glob("pool-*.info"):
+        try:
+            acct = (json.loads(p.read_text(encoding="utf-8-sig")).get("account") or {})
+        except Exception:
+            continue
+        uid = str(acct.get("uid") or "")
+        nick = acct.get("nickname")
+        if isinstance(nick, dict):  # $wbEncrypted 信封读不到
+            continue
+        label = uid_to_label.get(uid, "") or (nick.strip() if isinstance(nick, str) and nick.strip() else "")
+        if uid and label:
+            nick_to_label[uid] = label            # uid 前缀/完整 uid -> label
+            nick_to_label[uid[:8]] = label
+        if isinstance(nick, str) and nick.strip() and label:
+            nick_to_label[nick.strip()] = label  # nickname -> label
+
+    def label_of(raw: str) -> str:
+        return nick_to_label.get(raw, raw)
+
+    # --- 收入：签到日志，按账号 name ---
+    if SIGNIN_LOG.exists():
+        try:
+            lines = SIGNIN_LOG.read_text(encoding="utf-8", errors="ignore").splitlines()
+        except OSError:
+            lines = []
+        for line in lines:
+            idx = line.find("] ")
+            if idx < 0:
+                continue
+            try:
+                stamp = datetime.strptime(line[1:idx], "%Y-%m-%d %H:%M:%S")
+            except ValueError:
+                continue
+            if stamp.date().isoformat() != today:
+                continue
+            try:
+                payload = json.loads(line[idx + 2:])
+            except (ValueError, json.JSONDecodeError):
+                continue
+            for acct in (payload.get("accounts") or []):
+                if not isinstance(acct, dict):
+                    continue
+                raw_name = str(acct.get("account") or acct.get("uid") or "").strip()
+                if not raw_name:
+                    continue
+                name = label_of(raw_name)
+                report = str(acct.get("report") or "")
+                claimed = re.findall(r"成功领取\s*(\d+)\s*积分", report)
+                today_plus = re.findall(r"今日\s*\+(\d+)", report)
+                checkin = max([int(x) for x in (claimed + today_plus)] or [0])
+                s = slot(name)
+                s["checkin"] = max(s["checkin"], Decimal(checkin))  # 签到分当日只取一次
+                gifts = sum(int(x) for x in re.findall(r"领旅行礼物\s*\+(\d+)", report))
+                tasks = sum(int(x) for x in re.findall(r"\+credit(\d+)", report))
+                redeem = sum(int(x) for x in re.findall(r"连登兑换.*?\+(\d+)\s*积分", report))
+                s["extra"] += Decimal(gifts + tasks + redeem)  # 礼物/任务按轮累加
+
+    # --- 消耗：网关日志 credit= 按账号（label_of 已在函数顶部建立）---
+    # ← 行自带 account=，直接从它解析（并发下不能靠「最近的 →」猜账号，
+    # usage_stats() 早已踩过这个坑）；旧日志无 account= 时才回退 cur_acct。
+    req_re = re.compile(r"^\[(.*?)\]\s+→\s+.*?account=(\S+)")
+    ok_re = re.compile(r"^\[(.*?)\]\s+←\s+\S+\s+(?:account=(\S+?)\s+)?in=.*?credit=([0-9.]+)")
+    cur_acct = None
+    for name in ("gateway.log", "gateway.log.1", "gateway.log.2"):
+        path = POOL_DIR / name
+        if not path.exists():
+            continue
+        try:
+            glines = path.read_text(encoding="utf-8", errors="ignore").splitlines()
+        except OSError:
+            continue
+        for line in glines:
+            m = req_re.match(line)
+            if m:
+                cur_acct = m.group(2)
+                continue
+            om = ok_re.match(line)
+            if not om:
+                continue
+            raw_acct, credit = om.group(2) or cur_acct, om.group(3)
+            if not raw_acct:
+                continue
+            stamp_m = re.match(r"^\[(.*?)\]", line)
+            if not stamp_m:
+                continue
+            # 网关日志时间戳是 UTC（Z），按 UTC+8 归日
+            try:
+                ts = datetime.strptime(stamp_m.group(1)[:19], "%Y-%m-%dT%H:%M:%S")
+            except ValueError:
+                continue
+            if (ts + timedelta(hours=8)).date().isoformat() != today:
+                continue
+            slot(label_of(raw_acct))["spent"] += Decimal(credit)
+
+    return {
+        name: {"gained": money(v["checkin"] + v["extra"]), "spent": money(v["spent"])}
+        for name, v in out.items()
+    }
+
+
 def model_usage() -> dict:
     """按账号 + 模型统计网关日志里的用量与限流（429）。
 

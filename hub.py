@@ -580,7 +580,7 @@ PAGE = r"""<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
-<title>多平台积分中心</title>
+<title>积分中心</title>
 <style>
   :root { color-scheme: light; --bg:#f5f6f8; --card:#fff; --border:#e8eaed; --text:#1a1d21;
           --muted:#6b7280; --subtle:#9ca3af; --brand:#4f46e5; --ok:#059669; --warn:#d97706; --hot:#dc2626; }
@@ -593,11 +593,11 @@ PAGE = r"""<!DOCTYPE html>
   .meta { color:var(--muted); font-size:12px; }
   .layout { display:grid; grid-template-columns:minmax(0,1.15fr) minmax(0,1fr); gap:16px; align-items:start; }
   .col { display:flex; flex-direction:column; gap:14px; min-width:0; }
-  .kpis { display:grid; grid-template-columns:repeat(4,1fr); gap:10px; }
+  .summary-row { display:grid; grid-template-columns:repeat(4,1fr); gap:10px; align-items:stretch; }
+  .kpis, .usage { display:contents; }
   .kpi { background:var(--card); border:1px solid var(--border); border-radius:12px; padding:14px 16px; }
   .kpi-label { font-size:11px; color:var(--muted); letter-spacing:.3px; }
   .kpi-value { font-size:23px; font-weight:650; letter-spacing:-.5px; margin-top:6px; font-variant-numeric:tabular-nums; }
-  .kpi-sub { font-size:11px; color:var(--subtle); margin-top:4px; }
   .accounts { display:grid; grid-template-columns:repeat(2,1fr); gap:10px; }
   .acct { background:var(--card); border:1px solid var(--border); border-radius:12px; padding:14px 16px; }
   .acct-head { display:flex; align-items:center; gap:9px; }
@@ -605,7 +605,6 @@ PAGE = r"""<!DOCTYPE html>
             font-size:13px; font-weight:600; flex-shrink:0; }
   .acct-name { font-size:13px; font-weight:600; }
   .acct-uin { font-size:11px; color:var(--subtle); font-variant-numeric:tabular-nums; }
-  .plat-tag { font-size:10px; color:var(--muted); background:#f1f3f5; border-radius:4px; padding:2px 6px; }
   .edit { margin-left:auto; cursor:pointer; color:var(--subtle); font-size:14px; line-height:1; padding:2px 4px; border-radius:4px; }
   .edit:hover { color:var(--brand); background:#eef2ff; }
   .acct-value { font-size:22px; font-weight:650; letter-spacing:-.4px; margin-top:13px; font-variant-numeric:tabular-nums; }
@@ -613,11 +612,10 @@ PAGE = r"""<!DOCTYPE html>
   .bar { height:5px; background:#eef0f3; border-radius:3px; margin-top:10px; overflow:hidden; }
   .bar>i { display:block; height:100%; border-radius:3px; }
   .acct-foot { display:flex; justify-content:space-between; font-size:11px; color:var(--muted); margin-top:7px; }
-  .usage { display:grid; grid-template-columns:repeat(3,1fr); gap:10px; }
-  .usage-card { background:var(--card); border:1px solid var(--border); border-radius:12px; padding:12px 14px; }
-  .usage-label { font-size:11px; color:var(--muted); }
-  .usage-value { font-size:20px; font-weight:650; letter-spacing:-.4px; margin-top:5px; font-variant-numeric:tabular-nums; }
-  .usage-note { font-size:11px; color:var(--subtle); margin-top:4px; }
+  .acct-flow { font-size:11px; color:var(--muted); margin-top:5px; padding-top:5px; border-top:1px solid var(--border); }
+  .usage-card { background:var(--card); border:1px solid var(--border); border-radius:12px; padding:14px 16px; }
+  .usage-label { font-size:11px; color:var(--muted); letter-spacing:.3px; }
+  .usage-value { font-size:23px; font-weight:650; letter-spacing:-.5px; margin-top:6px; font-variant-numeric:tabular-nums; }
   .panel { background:var(--card); border:1px solid var(--border); border-radius:12px; overflow:hidden; }
   .panel-head { padding:12px 14px; border-bottom:1px solid var(--border); display:flex; justify-content:space-between; align-items:center; gap:10px; flex-wrap:wrap; }
   .panel-title { font-size:14px; font-weight:600; }
@@ -645,13 +643,13 @@ PAGE = r"""<!DOCTYPE html>
   .modal-x { cursor:pointer; font-size:18px; color:var(--muted); }
   .modal button { padding:10px 18px; border-radius:8px; border:0; background:var(--brand); color:#fff; cursor:pointer; font-size:13px; }
   .modal button:disabled { opacity:.5; cursor:default; }
-  @media (max-width:1100px){ .layout{grid-template-columns:1fr} .kpis,.accounts{grid-template-columns:repeat(2,1fr)} }
+  @media (max-width:1100px){ .layout{grid-template-columns:1fr} .summary-row,.accounts{grid-template-columns:repeat(2,1fr)} .kpi-value,.usage-value{font-size:19px} }
 </style>
 </head>
 <body>
 <div class="app">
 <header>
-  <h1>多平台积分中心</h1>
+  <h1>积分中心</h1>
   <div class="meta" id="meta">加载中…</div>
   <button id="refresh-btn" onclick="manualRefresh()" style="background:#4f46e5;margin-right:8px">↻ 刷新余额</button>
   <button id="checkin-btn" onclick="manualCheckin()" style="background:#059669;margin-right:8px">✓ 手动签到</button>
@@ -668,19 +666,16 @@ PAGE = r"""<!DOCTYPE html>
 </div>
 <div class="layout">
   <div class="col">
-    <div class="kpis" id="kpis"></div>
-    <div class="usage" id="usage"></div>
+    <div class="summary-row">
+      <div class="kpis" id="kpis"></div>
+      <div class="usage" id="usage"></div>
+    </div>
     <div class="accounts" id="accounts"><div class="dim">加载中…</div></div>
   </div>
   <div class="col">
     <div class="panel">
       <div class="panel-head"><span class="panel-title">模型限流状态</span><span class="panel-note" id="status-meta"></span></div>
       <div id="model-status" class="dim" style="padding:14px">加载中…</div>
-      <div style="padding:10px 14px 14px">
-        <input id="release-session" placeholder="session hash / 会话键" style="width:60%;padding:6px;background:#1f2937;color:#e5e7eb;border:1px solid #374151;border-radius:6px">
-        <button onclick="releaseSession()" style="background:#b45309">释放会话绑定</button>
-        <span id="release-result" class="panel-note" style="margin-left:8px"></span>
-      </div>
     </div>
   </div>
   </div>
@@ -724,12 +719,12 @@ function renderCredits(data) {
   const u = data.usage || {};
   document.getElementById('meta').textContent = '更新于 ' + data.at + ' · 手动刷新';
   document.getElementById('kpis').innerHTML = [
-    ['总剩余', ok.length ? fmt(remain) : '—', 'WorkBuddy 账号余额合计'],
-  ].map(([label,value,sub]) => `<div class="kpi"><div class="kpi-label">${label}</div><div class="kpi-value">${value}</div><div class="kpi-sub">${sub}</div></div>`).join('');
+    ['总剩余', ok.length ? fmt(remain) : '—'],
+  ].map(([label,value]) => `<div class="kpi"><div class="kpi-label">${label}</div><div class="kpi-value">${value}</div></div>`).join('');
   document.getElementById('accounts').innerHTML = rows.map(r => {
     const key = r.key || r.platform + ':' + r.uid;
     const head = `<div class="acct-head">${avatar(r.label,key)}
-        <div><div class="acct-name">${aliasOf(key,r.label||r.uid)}</div><div class="acct-uin">${r.uin||r.uid||''} <span class="plat-tag">${r.platform}</span></div></div>
+        <div><div class="acct-name">${aliasOf(key,r.label||r.uid)}</div><div class="acct-uin">${r.uin||r.uid||''}</div></div>
         <span class="edit" title="备注名" onclick="editAlias('${key}', '${(r.label||'').replace(/'/g,"")}')">✎</span>
       </div>`;
     if (r.health === 'revoked') return `<div class="acct">${head}<div class="err" style="margin-top:12px">登录态已吊销，请重新登录</div><div class="panel-note">本地令牌未过期不代表上游会话有效，需客户端重新登录</div></div>`;
@@ -742,6 +737,10 @@ function renderCredits(data) {
     const value = hasRemain
       ? `${fmt(r.remain)}<span>${hasTotal ? ' / '+fmt(r.total) : ' 无总额度'}</span>`
       : `<span style="font-size:14px">— 该平台无数值余额接口</span>`;
+    const g = Number(r.gained_today || 0), s = Number(r.spent_today || 0);
+    const flow = (g || s)
+      ? `<div class="acct-flow">今日 <b style="color:var(--ok)">+${fmt(g)}</b> <b style="color:var(--hot)">-${fmt(s)}</b></div>`
+      : '';
     const foot = hasTotal
       ? `<span>剩余 ${pct.toFixed(1)}%</span><span>已用 ${hasUsed ? fmt(r.used) : '—'}</span>`
       : `<span>${hasUsed ? '已用 '+fmt(r.used) : (r.detail || '无已用数据')}</span>`;
@@ -749,6 +748,7 @@ function renderCredits(data) {
       <div class="acct-value" style="${hasRemain?'':'font-size:14px;font-weight:500;color:var(--muted)'}">${value}</div>
       ${hasTotal ? `<div class="bar"><i style="width:${pct.toFixed(1)}%;background:${color}"></i></div>` : ''}
       <div class="acct-foot">${foot}</div>
+      ${flow}
     </div>`;
   }).join('');
   const us = CACHE.usage || u;
@@ -762,7 +762,7 @@ function renderModelStatus(d) {
   const el = document.getElementById('model-status');
   const items = d.modelStatus || [];
   const credits = (CACHE.overview?.accounts) || [];
-  document.getElementById('status-meta').textContent = (d.note || '') + ' · 手动刷新';
+  document.getElementById('status-meta').textContent = '手动刷新';
   if (!items.length) { el.innerHTML = '<div class="empty">暂无限流数据（网关无 429 记录时为空）</div>'; return; }
   el.innerHTML = '<div class="table-wrap"><table><thead><tr><th>模型</th><th>账号</th><th>状态</th><th class="num">剩余</th><th class="num">消耗</th></tr></thead><tbody>' +
     items.flatMap(s => {
@@ -820,22 +820,6 @@ async function manualCheckin() {
     meta.textContent = '签到请求失败：' + e;
   }
   btn.disabled = false;
-}
-// 释放会话亲和绑定：切换话题/账号后主动清掉旧 sticky
-async function releaseSession() {
-  const input = document.getElementById('release-session');
-  const result = document.getElementById('release-result');
-  const session = (input.value || '').trim();
-  if (!session) { result.textContent = '请先填会话键'; return; }
-  try {
-    const d = await (await fetch('/api/session/release', {
-      method:'POST', headers:{'content-type':'application/json'},
-      body: JSON.stringify({session})
-    })).json();
-    result.textContent = d.ok ? ('已释放 ' + d.removed + ' 条') : ('失败：' + (d.error || '未知'));
-  } catch(e) {
-    result.textContent = '请求失败：' + e;
-  }
 }
 // --- 设备授权登录：不退出桌面客户端，扫码/验证码新增账号 ---
 let loginState = '', loginTimer = null;
@@ -1110,28 +1094,6 @@ class PanelHandler(LocalOnlyMixin, BaseHTTPRequestHandler):
                 return
             from core import device_pool
             self._json(device_pool.install(data, str(data.get("label") or "")))
-        elif path == "/api/session/release":
-            data = self._read_body()
-            if data is None:
-                return
-            session = str(data.get("session") or "")
-            model = str(data.get("model") or "") or None
-            if not session:
-                self._json({"ok": False, "error": "缺少 session"}, 400)
-                return
-            # 转发到网关进程：网关内存里的 sticky 绑定只能由它自己清，
-            # 否则 30s 后 _save_loop 会把内存状态回写覆盖磁盘删除。
-            from urllib.error import URLError
-            from urllib.request import Request, urlopen
-            body = json.dumps({"session": session, "model": model}).encode("utf-8")
-            req = Request("http://127.0.0.1:8899/api/session/release", data=body,
-                          headers={"content-type": "application/json",
-                                   "host": "127.0.0.1:8899"}, method="POST")
-            try:
-                with urlopen(req, timeout=10) as resp:
-                    self._json(json.loads(resp.read().decode("utf-8")))
-            except (URLError, OSError, ValueError) as e:
-                self._json({"ok": False, "error": "网关释放失败：%s" % str(e)[:120]}, 502)
         elif path == "/api/checkin":
             # 真签到：调用 signin.py（全账号、幂等），不是 HubService.checkin 的只读状态。
             # 后台线程执行，避免签到脚本的长网络等待阻塞面板响应。
@@ -1480,21 +1442,6 @@ class GatewayHandler(LocalOnlyMixin, BaseHTTPRequestHandler):
         if self._reject_foreign_request():
             return
         path = urlparse(self.path).path
-        if path == "/api/session/release":
-            # 在网关进程内清 sticky（内存 + 磁盘）：面板进程无法清另一个进程的内存，
-            # 且网关 _save_loop 会把内存状态回写覆盖，必须从网关侧处理。
-            data = self._read_body()
-            if data is None:
-                return
-            from core.auto_route import release_session
-            session = str(data.get("session") or "")
-            model = str(data.get("model") or "") or None
-            if not session:
-                self._json({"ok": False, "error": "缺少 session"}, 400)
-                return
-            removed = release_session(session, model)
-            self._json({"ok": True, "removed": removed})
-            return
         if path in ANTHROPIC_PATHS:
             n = 0
             try:
