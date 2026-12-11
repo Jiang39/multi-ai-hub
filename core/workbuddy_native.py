@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import random
 import re
 import secrets
 import threading
@@ -28,6 +29,10 @@ POOL_DIR = ROOT / "runtime"
 GW_CONFIG = ROOT / "config" / "workbuddy-gateway.json"
 RL_FILE = POOL_DIR / "ratelimit.json"
 RESCAN_TTL_MS = 60_000
+
+# 会话亲和加成倍数：只在同一会话「已达标的候选」里轻微偏好原账号，
+# 不能大到压过余额权重（否则又变成 hash 到哪就用哪、富号饿死）。
+AFFINITY_BOOST = 2
 
 # from anthropic.ts
 EFFORT_MAP = {"low": "low", "medium": "high", "high": "high", "xhigh": "high", "max": "max"}
@@ -215,6 +220,9 @@ class Credential:
     refresh_expires_at: int | None
     domain: str | None
     enterprise_id: str | None
+    # 来源池文件路径：网关 401 被动刷新后据此原子回写新令牌，避免磁盘仍是旧 RT，
+    # 下次进程重启或保活脚本读到旧 RT 重放导致整条令牌链被吊销。
+    source_path: str | None = None
 
 
 class AccountPool:
@@ -227,6 +235,13 @@ class AccountPool:
         # 低余额迁移记忆：{session_key: (uid, expire_ms)}。sticky 目标余额过低时
         # 迁移到富号并记住，避免下一轮又被 hash 回穷号反复横跳。进程内、带 TTL。
         self.balance_migrated: dict[str, tuple[str, int]] = {}
+        self._refresh_flights: dict[str, threading.Event] = {}
+        # 进程内「access token 已被明确拒绝」集合：mock 友好，pick 直接读它，
+        # 不依赖磁盘文件，避免单测把测试 uid 写进真实 health-probe.json。
+        self.auth_rejected: set[str] = set()
+        # 近期 429 滑窗：{uid: [ts_s,...]}，60s 请求窗 + 600s 惩罚窗。
+        # 借鉴 workbuddy2api-hub：连续 429 指数升级到账号级冷却，避免无间隔换号打爆下游。
+        self.recent_429: dict[str, list[float]] = {}
         self.lock = threading.RLock()
 
     def _scan(self, force: bool = False) -> None:
@@ -270,6 +285,7 @@ class AccountPool:
                 expires_at=int(exp) if isinstance(exp, (int, float)) else None,
                 refresh_expires_at=int(auth["refreshExpiresAt"]) if isinstance(auth.get("refreshExpiresAt"), (int, float)) else None,
                 domain=auth.get("domain"), enterprise_id=acct.get("enterpriseId"),
+                source_path=str(f),
             )
             if cred.refresh_expires_at and cred.refresh_expires_at < now_ms():
                 continue
@@ -321,6 +337,63 @@ class AccountPool:
         # 落盘：网关重启后仍能避开失效账号（否则 sticky 又会选中它导致 401）。
         MODEL_COOLDOWNS.write()
 
+    def note_rate_limit(self, uid: str, model: str, cfg: dict[str, Any] | None = None,
+                        first_model_only: bool = True) -> int:
+        """记 429 并分层冷却：第一次只冷模型，连续二次升级账号级，指数退避带抖动。
+
+        返回本次冷却秒数（0 表示未冷却）。近期 429 计数同时进入 pick 的排序，
+        让频繁 429 的号自动降权，但 sticky 绑定仍优先原号。
+        """
+        cfg = cfg if cfg is not None else _load_cfg()
+        now = time.time()
+        with self.lock:
+            events = [t for t in self.recent_429.get(uid, []) if now - t < 600]
+            events.append(now)
+            self.recent_429[uid] = events
+            count = len(events)
+        base = float(cfg.get("rateLimitBackoffBaseMs") or 1000) / 1000.0
+        cap = float(cfg.get("rateLimitBackoffMaxMs") or 60000) / 1000.0
+        cap = max(base, cap)
+        delay = min(cap, base * (2 ** min(max(0, count - 1), 6)))
+        delay = delay * random.uniform(0.85, 1.15)
+        if delay <= 0:
+            return 0
+        if count == 1 and first_model_only:
+            # 第一次只冷当前模型：同账号其它模型仍可用，不因一次 429 整号停掉。
+            MODEL_COOLDOWNS.mark(self.cooldown_key(uid), model, now_ms() + int(delay * 1000))
+        else:
+            self.mark_limited(uid, ms=int(delay * 1000))
+            MODEL_COOLDOWNS.mark(self.cooldown_key(uid), model, now_ms() + int(delay * 1000))
+        return int(delay)
+
+    def recent_429_count(self, uid: str, window_s: float = 600.0) -> int:
+        now = time.time()
+        with self.lock:
+            events = [t for t in self.recent_429.get(uid, []) if now - t < window_s]
+            self.recent_429[uid] = events
+            return len(events)
+
+    def mark_auth_rejected(self, uid: str) -> None:
+        """access token 已被上游明确拒绝：立即退出选号直到重登。"""
+        with self.lock:
+            getattr(self, "auth_rejected", set()).add(uid)
+        # 磁盘状态用于面板展示与跨进程可见；写失败不影响本次选号排除。
+        try:
+            from . import health_probe
+            health_probe.mark_auth_rejected(uid, "gateway401")
+        except Exception:
+            pass
+
+    def unmark_auth_rejected(self, uid: str) -> None:
+        """重登/刷新证明链路恢复时清除进程内排除标记。"""
+        with self.lock:
+            getattr(self, "auth_rejected", set()).discard(uid)
+
+    def cooldown_key(self, uid: str) -> str:
+        """模型冷却 key 与面板口径一致：优先 uin，空 uin 回退 uid。"""
+        c = next((x for x in self.credentials if x.uid == uid), None)
+        return (c.uin or c.uid) if c else uid
+
     def token_for(self, c: Credential) -> str:
         return self.refreshed.get(c.uid, c.access_token)
 
@@ -368,8 +441,18 @@ class AccountPool:
                 return 1
             v = bal.get(c.uid)
             if v is None:
-                return min_w  # 余额未知：保底权重，不歧视也不优待
-            return max(int(v), min_w)
+                base = min_w  # 余额未知：保底权重，不歧视也不优待
+            else:
+                base = max(int(v), min_w)
+            # 近期 429 降权：同一账号短时间内反复限流时，减少被继续选中概率；
+            # 保底 min_w 保证不会被完全饿死（预算账单与粘性仍由别处保证）。
+            try:
+                n429 = self.recent_429_count(c.uid)
+            except Exception:
+                n429 = 0
+            if n429:
+                base = max(min_w, int(base / (1 + n429)))
+            return base
 
         def weighted_choice(cands: list[Credential]) -> Credential:
             if bal is None or not cands:
@@ -391,7 +474,10 @@ class AccountPool:
 
         with self.lock:
             self._scan()
-            lst = self.credentials
+            # access token 已被上游明确拒绝的号完全退出选号（等价禁用，但保留
+            # 凭证等重登覆盖）；renew_dead 仍可选号跑量，不在这里排除。
+            rejected = getattr(self, "auth_rejected", None) or set()
+            lst = [c for c in self.credentials if c.uid not in rejected]
             if not lst:
                 return None
             if preferred:
@@ -401,22 +487,34 @@ class AccountPool:
                         return c
             if cfg.get("stickyRouting") and session_key:
                 want = lst[int.from_bytes(hashlib.sha256(session_key.encode()).digest()[:8], "big") % len(lst)]
-                # 迁移记忆优先：之前因低余额从 want 迁走的会话，继续用同一个富号，
-                # 否则下一轮 hash 又回穷号，来回横跳会破坏多轮上下文。
-                memo = self.balance_migrated.get(session_key)
-                if memo and now_ms() < memo[1]:
-                    saved = next((c for c in lst if c.uid == memo[0]), None)
-                    # 复查余额：迁移到的富号被本会话消耗到阈值以下后必须重新迁走，
-                    # 否则记忆反而把会话钉在穷号上，余额保护彻底失效。
-                    if saved and not blocked(saved) and not low(saved):
-                        return saved
-                    self.balance_migrated.pop(session_key, None)
-                if not blocked(want) and not low(want):
-                    return want
-                # sticky 目标冷却或余额过低：从其余可用且余额达标的候选里加权选。
+                # 达标候选（未冷却且余额 >= 阈值）：余额加权从这里选，让富号真正多消耗。
+                # 关键修正：此前 want 命中达标号就直接 return，绕过了加权，导致 hash 到
+                # 哪个号就一直用哪个号（实测余额 3251 的号只用 1 次，651 的号用 608 次）。
                 fresh = [c for c in lst if not blocked(c) and not low(c)]
                 if fresh:
-                    picked = weighted_choice(fresh)
+                    # 会话亲和只作「温和加成」：对每个候选乘一个亲和系数，而不是无条件短路。
+                    # 迁移记忆同样只是加成；低余额账号已由 fresh 过滤（200 保护），
+                    # 亲和不会把会话重新拉回穷号。
+                    affinity = {c.uid: 1 for c in fresh}
+                    affinity[want.uid] = affinity.get(want.uid, 1) * AFFINITY_BOOST
+                    memo = self.balance_migrated.get(session_key)
+                    if memo and now_ms() < memo[1] and memo[0] in affinity:
+                        affinity[memo[0]] = affinity.get(memo[0], 1) * AFFINITY_BOOST
+
+                    def stick_weight(c: Credential) -> int:
+                        return weight(c) * affinity.get(c.uid, 1)
+
+                    total = sum(stick_weight(c) for c in fresh)
+                    r = secrets.randbelow(total) if total > 0 else 0
+                    acc = 0
+                    picked = fresh[-1]
+                    for c in fresh:
+                        acc += stick_weight(c)
+                        if r < acc:
+                            picked = c
+                            break
+                    # 记住本次选择，下一轮给同一会话同样的亲和加成；若目标掉到阈值
+                    # 以下则被 fresh 过滤，记忆自然失效，不额外复查。
                     if len(self.balance_migrated) > 5000:  # 上限防止无限增长
                         oldest = min(self.balance_migrated, key=lambda k: self.balance_migrated[k][1])
                         self.balance_migrated.pop(oldest, None)
@@ -444,9 +542,77 @@ class AccountPool:
         return c.nickname or c.uin or c.uid[:8]
 
     def refresh(self, c: Credential) -> Credential | None:
-        """token 刷新（本进程内覆盖层）；token 还有 26+ 天，极少触发。"""
+        """token 刷新：单飞 + 新令牌先落盘；一次性 refresh token 防重放。
+
+        借鉴 yreidev：上游对 refreshToken 一次性轮换，旧 RT 重放会回 12153 并
+        作废整条令牌链。因此：
+        - 同一 uid 同一时刻只放一个刷新在途（进程内单飞），其余调用复用结果；
+        - 拿到新 AT/RT 后先写内存并原子落盘，后续任何失败都不回滚新令牌；
+        - 换 IP/重试只允许在请求写出前（DNS/拨号失败），发包后失败不重放旧 RT。
+        """
         if not c.refresh_token:
             return None
+        # 进程内单飞：key 用 uid，避免 sticky 并发请求同时拿同一个 RT 打上游。
+        with self.lock:
+            flight = self._refresh_flights.get(c.uid)
+            if flight is None:
+                flight = threading.Event()
+                self._refresh_flights[c.uid] = flight
+                leader = True
+            else:
+                leader = False
+        if not leader:
+            # 等待领头请求完成；等待期间它已写回 self.refreshed / credentials。
+            flight.wait(timeout=35)
+            updated = next((x for x in self.credentials if x.uid == c.uid), None)
+            return updated or c
+
+        try:
+            return self._refresh_once(c)
+        finally:
+            with self.lock:
+                self._refresh_flights.pop(c.uid, None)
+                flight.set()
+
+    @staticmethod
+    def _write_back_token(c: Credential, token: str, new_rt: str,
+                          expires_at: int | None, refresh_expires_at: int | None) -> bool:
+        """新令牌原子写回来源池文件，带跨进程单调性守卫。
+
+        网关（401 被动刷新）与 refresh-accounts.py（保活）会并发写同一批池文件。
+        若两边各拿旧 RT 轮换，后完成的一方可能用旧链覆盖新链，导致 12153 整链吊销。
+        因此写盘前重读磁盘：若磁盘 RT 已变成第三个值且其 refreshExpiresAt 不早于本次
+        结果，说明别的进程刚写过更新的令牌，放弃本次覆盖（内存仍用本次新令牌）。
+        返回是否实际写盘。
+        """
+        path = getattr(c, "source_path", None)
+        if not path:
+            return False
+        try:
+            p = Path(path)
+            data = json.loads(p.read_text(encoding="utf-8-sig"))
+            auth = data.setdefault("auth", {})
+            disk_rt = str(auth.get("refreshToken") or "")
+            if (disk_rt and disk_rt not in (c.refresh_token or "", new_rt)):
+                disk_exp = auth.get("refreshExpiresAt")
+                if isinstance(disk_exp, (int, float)) and (refresh_expires_at is None
+                                                           or disk_exp >= refresh_expires_at):
+                    return False  # 别的进程已写入更新的令牌链，不回退
+            auth["accessToken"] = token
+            auth["refreshToken"] = new_rt
+            if expires_at is not None:
+                auth["expiresAt"] = expires_at
+            if refresh_expires_at is not None:
+                auth["refreshExpiresAt"] = refresh_expires_at
+            tmp = p.with_name(f"{p.name}.{uuid.uuid4().hex}.refresh.tmp")
+            tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+            tmp.replace(p)
+            return True
+        except Exception:
+            # 落盘失败由下次 sync/保活兜底；内存已换 token，不影响本次请求。
+            return False
+
+    def _refresh_once(self, c: Credential) -> Credential | None:
         cfg = _load_cfg()
         up = cfg.get("upstream") or {}
         url = str(up.get("baseUrl", "")).rstrip("/") + str(up.get("refreshPath", ""))
@@ -456,22 +622,50 @@ class AccountPool:
                 "x-refresh-token": c.refresh_token,
                 "x-auth-refresh-source": "plugin",
             })
+            # 发包后（超时/5xx/12153）一律不再重放旧 RT：urllib 自身不做重试。
             with urlopen(req, timeout=30) as res:
                 d = json.loads(res.read().decode("utf-8", "replace"))
         except Exception:
             return None
         token = d.get("accessToken") or d.get("access_token")
         if not token:
+            # 上游可能已消费旧 RT 并下发新 RT，但响应缺新 AT：仍尽量保存新 RT。
+            new_rt = d.get("refreshToken") or d.get("refresh_token")
+            if new_rt and new_rt != c.refresh_token:
+                self._write_back_token(c, c.access_token, str(new_rt), None, None)
             return None
-        new_rt = d.get("refreshToken") or c.refresh_token
+        new_rt = str(d.get("refreshToken") or d.get("refresh_token") or c.refresh_token)
+        # 单调性：新 AT 与旧相同说明没换令牌，不保存（避免误判成功）。
+        if token == c.access_token:
+            return None
+
+        def _as_ms(key: str) -> int | None:
+            v = d.get(key)
+            if isinstance(v, (int, float)):
+                return int(v)
+            return None
+
+        exp_at = _as_ms("expiresAt")
+        rt_exp = _as_ms("refreshExpiresAt")
+        # 先落盘后广播：先持久化新令牌，再更新内存让其它请求立即拿到新令牌。
+        self._write_back_token(c, str(token), new_rt, exp_at, rt_exp)
+        updated = Credential(**{**c.__dict__, "access_token": str(token),
+                                "refresh_token": new_rt,
+                                "expires_at": exp_at if exp_at is not None else c.expires_at,
+                                "refresh_expires_at": rt_exp if rt_exp is not None else c.refresh_expires_at})
         with self.lock:
-            self.refreshed[c.uid] = token
-            # 新 refresh_token 回写池内凭据，否则下次 401 仍用旧 R1 刷新
-            for item in self.credentials:
+            self.refreshed[c.uid] = str(token)
+            for i, item in enumerate(self.credentials):
                 if item.uid == c.uid:
-                    item.refresh_token = new_rt
-                    item.access_token = token
-        return Credential(**{**c.__dict__, "access_token": token, "refresh_token": new_rt})
+                    self.credentials[i] = updated
+        # 刷新成功证明链路恢复：清掉旧的 renew_dead / auth_rejected 标记。
+        self.unmark_auth_rejected(c.uid)
+        try:
+            from . import health_probe
+            health_probe.clear_account_state(c.uid)
+        except Exception:
+            pass
+        return updated
 
 
 POOL = AccountPool()
@@ -1206,8 +1400,10 @@ def chat_sync(model: str, payload: dict[str, Any],
             # 上游 429 是「账号×模型」级：只封这个账号的当前模型，
             # 不能写账号级冷却，否则该账号其它模型（如 deepseek）也被一起停用。
             reset = parse_rate_limit_reset(res if isinstance(res, str) else "")
-            MODEL_COOLDOWNS.mark(cred.uin or cred.uid, real,
-                                 reset[0] if reset else now_ms() + int(cfg.get("rateLimitCooldownMs") or 60000))
+            if reset:
+                MODEL_COOLDOWNS.mark(cred.uin or cred.uid, real, reset[0])
+            else:
+                POOL.note_rate_limit(cred.uid, real, cfg)
         _log(f"← {real} account={POOL.label(cred)} 失败 HTTP {status}")
         return {"error": {"message": safe_error(res),
                           "type": "upstream_error", "status": status}}
@@ -1308,6 +1504,9 @@ def handle_messages(req: dict[str, Any], preferred: str | None = None
                 cred = refreshed
                 _log(f"   {POOL.label(cred)} 令牌已刷新，重试")
                 status, res = forward_chat(cfg, cred, POOL.token_for(cred), body)
+            else:
+                # 401 且刷新失败：access token 已被上游明确拒绝 → 完全不可用，必须重登。
+                POOL.mark_auth_rejected(cred.uid)
 
         if status == 200:
             MODEL_COOLDOWNS.clear(cred.uin or cred.uid, model)
@@ -1318,8 +1517,10 @@ def handle_messages(req: dict[str, Any], preferred: str | None = None
         last_message = res if isinstance(res, str) else ""
         if status == 429:
             reset = parse_rate_limit_reset(last_message)
-            until = reset[0] if reset else now_ms() + int(cfg.get("rateLimitCooldownMs") or 60000)
-            MODEL_COOLDOWNS.mark(cred.uin or cred.uid, model, until)
+            if reset:
+                MODEL_COOLDOWNS.mark(cred.uin or cred.uid, model, reset[0])
+            else:
+                POOL.note_rate_limit(cred.uid, model, cfg)
         # 内容救援记忆（默认关闭）：同形状请求若已确认必须 strip，直接发无 system 的 body
         mem_enabled = bool(cfg.get("contentRescueMemory", False))
         shape_key = _strip_shape_key(body, model) if mem_enabled else ""
@@ -1414,8 +1615,14 @@ def handle_messages(req: dict[str, Any], preferred: str | None = None
                 # 401 才是账号级失效，由下面的分支记账号级冷却。
                 reset = parse_rate_limit_reset(last_message)
                 if status == 429:
-                    MODEL_COOLDOWNS.mark(cur.uin or cur.uid, model,
-                                         reset[0] if reset else now_ms() + int(cfg.get("rateLimitCooldownMs") or 60000))
+                    if reset:
+                        MODEL_COOLDOWNS.mark(cur.uin or cur.uid, model, reset[0])
+                    else:
+                        POOL.note_rate_limit(cur.uid, model, cfg)
+                    # 换号前短退避：避免 429 后立刻把下一个账号也打爆。
+                    # 0.25s 起步指数到 2s，±20% 抖动；只影响重试路径，不阻塞首请求。
+                    _rb = min(2.0, 0.25 * (2 ** min(len(tried) - 1, 3)))
+                    time.sleep(_rb * random.uniform(0.8, 1.2))
                 # 传 model 让 pick 同时避开该模型的冷却；POOL.pick 仍是 fail-open，
                 # 全部候选都被挡时会硬返回一个账号，所以还要排除已经试过的。
                 nxt = POOL.pick(None, session_key(req), model=model)

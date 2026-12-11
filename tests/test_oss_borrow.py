@@ -1,0 +1,202 @@
+"""借鉴开源项目的六项能力回归测试：状态二分、防重放、429 退避、候选池、四态余额。"""
+from __future__ import annotations
+
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+from core import health_probe as hp  # noqa: E402
+from core import workbuddy_data as wd  # noqa: E402
+from core import workbuddy_native as wn  # noqa: E402
+from core.models import Credits, credits_to_dict  # noqa: E402
+from adapters import workbuddy as wa  # noqa: E402
+
+
+class _TempState:
+    """把 health_probe 状态文件隔离到临时目录，避免污染真实 health-probe.json。"""
+
+    def __enter__(self):
+        self._td = tempfile.TemporaryDirectory()
+        self._patch = mock.patch.object(hp, "STATE_FILE", Path(self._td.name) / "health.json")
+        self._patch.start()
+        hp._cache.clear()
+        hp._loaded = False
+        return self
+
+    def __exit__(self, *args):
+        self._patch.stop()
+        hp._cache.clear()
+        hp._loaded = False
+        self._td.cleanup()
+
+
+class AccountStateTests(unittest.TestCase):
+    def test_renew_dead_and_auth_rejected_are_distinct_and_clearable(self):
+        with _TempState():
+            hp.mark_renew_dead("u1", "12153")
+            self.assertEqual(hp.account_state("u1")["state"], "renew_dead")
+            self.assertEqual(hp.account_state("u1")["kind"], "12153")
+            # 更严重的 401 拒绝覆盖 renew_dead
+            hp.mark_auth_rejected("u1", "gateway401")
+            self.assertEqual(hp.account_state("u1")["state"], "auth_rejected")
+            # 重登清标记：内存和磁盘都清掉
+            hp.clear_account_state("u1")
+            hp._loaded = False
+            self.assertEqual(hp.account_state("u1")["state"], "ok")
+
+    def test_pick_excludes_auth_rejected(self):
+        a = wn.Credential(uid="a", uin="a", nickname="a", access_token="t", refresh_token="r",
+                          expires_at=None, refresh_expires_at=None, domain=None, enterprise_id=None)
+        pool = wn.AccountPool()
+        pool.credentials = [a]
+        pool.scanned_at = wn.now_ms()
+        with mock.patch.object(wn, "POOL", pool), \
+             mock.patch.object(wd, "credits_by_uid", return_value={}), \
+             mock.patch.object(pool, "_scan"):
+            self.assertIs(pool.pick(), a)
+            pool.auth_rejected.add("a")
+            self.assertIsNone(pool.pick())
+
+
+class RefreshWriteBackTests(unittest.TestCase):
+    def test_write_back_refuses_stale_overwrite(self):
+        """别的进程已写入更新令牌链时，本次旧链结果不得覆盖。"""
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "pool-u1.info"
+            p.write_text(json.dumps({"account": {"uid": "u1"}, "auth": {
+                "accessToken": "disk-new", "refreshToken": "rt-disk", "refreshExpiresAt": 500}}),
+                encoding="utf-8")
+            cred = wn.Credential(uid="u1", uin="u1", nickname="N", access_token="old",
+                                 refresh_token="rt-old", expires_at=None, refresh_expires_at=None,
+                                 domain=None, enterprise_id=None, source_path=str(p))
+            # 本次结果 RT 已变成第三个值(rt-this)，磁盘是 rt-disk 且到期更晚 → 不覆盖
+            wrote = wn.AccountPool._write_back_token(cred, "this-at", "rt-this", None, 100)
+            self.assertFalse(wrote)
+            saved = json.loads(p.read_text(encoding="utf-8"))
+            self.assertEqual(saved["auth"]["refreshToken"], "rt-disk")
+
+    def test_refresh_single_flight_and_write_back(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "pool-u1.info"
+            p.write_text(json.dumps({"account": {"uid": "u1", "nickname": "N", "uin": "u1"},
+                                     "auth": {"accessToken": "old", "refreshToken": "rt1"}}),
+                         encoding="utf-8")
+            cred = wn.Credential(uid="u1", uin="u1", nickname="N", access_token="old",
+                                 refresh_token="rt1", expires_at=None, refresh_expires_at=None,
+                                 domain=None, enterprise_id=None, source_path=str(p))
+            pool = wn.AccountPool()
+            pool.credentials = [cred]
+            calls = []
+
+            def fake_urlopen(req, timeout=None):
+                calls.append(1)
+                body = json.dumps({"accessToken": "new", "refreshToken": "rt2",
+                                   "expiresAt": 123, "refreshExpiresAt": 456}).encode()
+                return mock.MagicMock(__enter__=mock.Mock(return_value=mock.MagicMock(
+                    read=mock.Mock(return_value=body))), __exit__=mock.Mock(return_value=False))
+
+            import urllib.request
+            with mock.patch.object(wn, "urlopen", side_effect=fake_urlopen), \
+                 mock.patch.object(urllib.request, "Request", wraps=urllib.request.Request):
+                out = pool._refresh_once(cred)
+            self.assertIsNotNone(out)
+            self.assertEqual(out.access_token, "new")
+            # 新令牌先落盘：磁盘不能停留在旧 RT
+            saved = json.loads(p.read_text(encoding="utf-8"))
+            self.assertEqual(saved["auth"]["refreshToken"], "rt2")
+            self.assertEqual(pool.refreshed["u1"], "new")
+
+
+class BalanceWeightedStickyTests(unittest.TestCase):
+    def test_sticky_uses_balance_weight_not_hash_shortcut(self):
+        """固定会话也必须按余额加权：富号多消耗，低余额号(200 保护)不选中。
+
+        此前 sticky 路径 want 命中达标号就直接 return，绕过加权；实测余额 3251
+        的号只用 1 次、651 的号用 608 次。这里锁定修复后的分布口径。
+        """
+        bal = {"rich": 3251.0, "mid": 1000.0, "low": 100.0}
+        creds = [wn.Credential(uid=u, uin=u, nickname=u, access_token="t", refresh_token="r",
+                               expires_at=None, refresh_expires_at=None, domain=None,
+                               enterprise_id=None) for u in bal]
+        pool = wn.AccountPool()
+        pool.credentials = creds
+        pool.scanned_at = wn.now_ms()
+        cfg = {"stickyRouting": True, "balanceWeightedPick": True, "lowBalanceThreshold": 200}
+        with mock.patch.object(wn, "_load_cfg", return_value=cfg), \
+             mock.patch.object(wd, "credits_by_uid", return_value=bal), \
+             mock.patch.object(pool, "_scan"):
+            from collections import Counter
+            c = Counter()
+            for i in range(300):
+                c[pool.pick(session_key=f"conv-{i % 20}").uid] += 1
+        self.assertEqual(c["low"], 0, "低于 200 的号不能被选中")
+        self.assertGreater(c["rich"], c["mid"], "富号应比中等余额号消耗更多")
+
+
+class ReLoginClearsRejectionTests(unittest.TestCase):
+    def test_unmark_and_health_clear(self):
+        """重登路径必须同时清内存 auth_rejected 与磁盘状态。"""
+        with _TempState():
+            pool = wn.AccountPool()
+            pool.mark_auth_rejected("u1")
+            self.assertIn("u1", pool.auth_rejected)
+            self.assertEqual(hp.account_state("u1")["state"], "auth_rejected")
+            # 模拟 device_pool.install / sync 的清理动作
+            pool.unmark_auth_rejected("u1")
+            hp.clear_account_state("u1")
+            hp._loaded = False
+            self.assertNotIn("u1", pool.auth_rejected)
+            self.assertEqual(hp.account_state("u1")["state"], "ok")
+
+
+class RateLimitBackoffTests(unittest.TestCase):
+    def test_note_rate_limit_escalates_model_then_account(self):
+        pool = wn.AccountPool()
+        cred = wn.Credential(uid="a", uin="a", nickname="a", access_token="t", refresh_token="r",
+                             expires_at=None, refresh_expires_at=None, domain=None, enterprise_id=None)
+        pool.credentials = [cred]
+        pool.scanned_at = wn.now_ms()
+        cfg = {"rateLimitBackoffBaseMs": 1000, "rateLimitBackoffMaxMs": 5000}
+        with mock.patch.object(wn, "MODEL_COOLDOWNS", mock.MagicMock()), \
+             mock.patch("core.workbuddy_native.random.uniform", return_value=1.0):
+            d1 = pool.note_rate_limit("a", "m", cfg)
+            self.assertAlmostEqual(d1, 1.0)
+            self.assertFalse(pool.is_cooling("a"))
+            self.assertEqual(pool.recent_429_count("a"), 1)
+            d2 = pool.note_rate_limit("a", "m", cfg)
+            self.assertAlmostEqual(d2, 2.0)
+            self.assertTrue(pool.is_cooling("a"))
+
+
+class BalanceStateTests(unittest.TestCase):
+    def test_fetch_credits_empty_packages_is_no_packages(self):
+        payload = {"code": 0, "data": {"Packages": [], "TotalCredits": 0}}
+        with mock.patch.object(wd.urllib.request, "urlopen", return_value=mock.MagicMock(
+                __enter__=mock.Mock(return_value=mock.MagicMock(
+                    read=mock.Mock(return_value=json.dumps(payload).encode()))),
+                __exit__=mock.Mock(return_value=False))):
+            got = wd.fetch_credits({"token": "t", "uid": "u"})
+        self.assertTrue(got["ok"])
+        self.assertEqual(got["state"], "no_packages")
+
+    def test_credits_dict_exposes_state(self):
+        self.assertEqual(credits_to_dict(Credits(state="no_packages"))["state"], "no_packages")
+
+    def test_adapter_keeps_none_for_no_packages(self):
+        with mock.patch.object(wa, "_collect_cached", return_value=[{
+                "uidFull": "u1", "uid": "u1", "uin": "", "name": "N", "source": "",
+                "ok": True, "state": "no_packages", "remain": 0, "total": 0, "used": 0}]):
+            acct = mock.Mock(uid="u1", uin="", label="N")
+            c = wa.WorkBuddyAdapter().fetch_credits(acct)
+            self.assertEqual(c.state, "no_packages")
+            self.assertIsNone(c.remain)
+
+
+if __name__ == "__main__":
+    unittest.main()

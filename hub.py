@@ -714,7 +714,9 @@ function renderCredits(data) {
     const br = typeof b.remain === 'number' ? b.remain : -1;
     return br - ar;
   });
-  const ok = rows.filter(r => r.ok && typeof r.remain === 'number' && isFinite(r.remain));
+  // 四态：ok=真实积分、no_packages=上游未返回积分包（不等于 0）、
+  // error=查询失败、unknown=本地没有数值。汇总只对 ok 求和，避免把未知当 0。
+  const ok = rows.filter(r => r.ok && r.state === 'ok' && typeof r.remain === 'number' && isFinite(r.remain));
   const remain = ok.reduce((s,r)=>s+r.remain,0);
   const u = data.usage || {};
   document.getElementById('meta').textContent = '更新于 ' + data.at + ' · 手动刷新';
@@ -729,6 +731,7 @@ function renderCredits(data) {
       </div>`;
     if (r.health === 'revoked') return `<div class="acct">${head}<div class="err" style="margin-top:12px">登录态已吊销，请重新登录</div><div class="panel-note">本地令牌未过期不代表上游会话有效，需客户端重新登录</div></div>`;
     if (!r.ok) return `<div class="acct">${head}<div class="err" style="margin-top:12px">${r.error||'查询失败'}</div></div>`;
+    if (r.state === 'no_packages') return `<div class="acct">${head}<div class="acct-value" style="font-size:14px;font-weight:500;color:var(--muted)">— 上游未返回积分</div><div class="panel-note">接口成功但未返回积分包；可能本区间无请求或账号未开通计费，不代表余额为 0</div></div>`;
     const hasRemain = typeof r.remain === 'number' && isFinite(r.remain);
     const hasTotal = typeof r.total === 'number' && isFinite(r.total) && r.total > 0;
     const hasUsed = typeof r.used === 'number' && isFinite(r.used);

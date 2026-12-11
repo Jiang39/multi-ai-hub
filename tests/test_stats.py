@@ -298,7 +298,8 @@ class PerAccountTodayTests(unittest.TestCase):
     """单账号卡片今日 +/-：签到分取一次、礼物累加、消耗按 credit 归账号。"""
 
     def setUp(self):
-        # per_account_today 有 30s 缓存，每个测试用不同 fixture，必须重置
+        # per_account_today 有 30s 缓存，每个测试用不同 fixture，必须重置；
+        # _FLOW_AT 用 monotonic 计时，不重置会让下一个测试命中上一条 fixture 的缓存。
         wd._FLOW_CACHE, wd._FLOW_AT, wd._FLOW_FETCHING = {}, 0.0, False
 
     def test_income_checkin_once_and_gifts_accumulate(self):
@@ -328,9 +329,10 @@ class PerAccountTodayTests(unittest.TestCase):
 
     def test_spend_attributed_by_credit_and_nickname_mapping(self):
         import json as _json
-        from datetime import datetime as _dt, timedelta, timezone
-        tz = timezone(timedelta(hours=8))
-        stamp = _dt.now(tz).strftime("%Y-%m-%dT%H:%M:%S")  # UTC 显示，+8h 后仍是今天
+        from datetime import datetime as _dt, timezone
+        # 网关日志时间戳是 UTC（带 Z），per_account_today 会 +8h 归日；fixture 必须用
+        # UTC 时间，否则 UTC+8 的下午时间再加 8h 会落到次日，消耗被算到明天。
+        stamp = _dt.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
         lines = [
             f"[{stamp}] → 流式 model=deepseek account=wiki in=1 out=1 credit=0",
             f"[{stamp}] ← deepseek account=wiki in=1 out=1 credit=0.75 100ms",
@@ -356,9 +358,9 @@ class PerAccountTodayTests(unittest.TestCase):
     def test_spend_uses_response_line_account_not_last_request(self):
         """并发交错时 ← 行自带 account，不能记到最近的 → 行账号上。"""
         import json as _json
-        from datetime import datetime as _dt, timedelta, timezone
-        tz = timezone(timedelta(hours=8))
-        stamp = _dt.now(tz).strftime("%Y-%m-%dT%H:%M:%S")
+        from datetime import datetime as _dt, timezone
+        # 同上：网关日志按 UTC 记时，这里必须用 UTC 避免二次 +8h 跨日。
+        stamp = _dt.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
         lines = [
             f"[{stamp}] → 流式 model=m account=A in=1 out=1 credit=0",
             f"[{stamp}] → 流式 model=m account=B in=1 out=1 credit=0",

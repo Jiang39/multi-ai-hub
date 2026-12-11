@@ -40,6 +40,73 @@ _lock = threading.RLock()
 _cache: dict[str, dict[str, Any]] = {}
 _loaded = False
 
+# 刷新令牌状态：区分「rt 死了但 access token 还能用」与「access token 已被明确拒绝」。
+# 借鉴 workbuddy2api-panel 的 renew_dead / auth_rejected 语义：前者仍可选号跑量，
+# 后者必须退出选号直到重登。与 health-probe.json 同文件、独立 key 前缀，便于统一持久化。
+_RT_PREFIX = "rt:"
+_RT_KINDS = ("revoked", "expired", "invalid_grant", "12153", "gateway401", "unknown")
+
+
+def _rt_key(uid: str) -> str:
+    return _RT_PREFIX + str(uid)
+
+
+def mark_renew_dead(uid: str, kind: str = "unknown") -> str:
+    """标记 refresh token 已失效但 access token 仍可用（仍能跑量，到期即断服）。
+
+    kind 取 upstream 判词，供面板区分「等窗口重登」还是「彻底废了」。
+    """
+    if kind not in _RT_KINDS:
+        kind = "unknown"
+    with _lock:
+        _load()
+        key = _rt_key(uid)
+        old = _cache.get(key) or {}
+        rec = {"state": "renew_dead", "kind": kind,
+               "checked_at": old.get("checked_at") or time.time()}
+        _cache[key] = rec
+        _persist()
+        return str(rec["checked_at"])
+
+
+def mark_auth_rejected(uid: str, kind: str = "gateway401") -> str:
+    """标记 access token 已被上游明确拒绝：完全不可用，必须重登。
+
+    与 renew_dead 互斥——信号更严重，覆盖前者；重登后由 clear_account_state 清除。
+    """
+    if kind not in _RT_KINDS:
+        kind = "unknown"
+    with _lock:
+        _load()
+        key = _rt_key(uid)
+        rec = {"state": "auth_rejected", "kind": kind, "checked_at": time.time()}
+        _cache[key] = rec
+        _persist()
+        return str(rec["checked_at"])
+
+
+def account_state(uid: str) -> dict[str, Any]:
+    """返回账号的刷新态：{state: ok|renew_dead|auth_rejected, kind, checked_at}。"""
+    with _lock:
+        _load()
+        rec = _cache.get(_rt_key(uid)) or {}
+        if rec.get("state") not in ("renew_dead", "auth_rejected"):
+            return {"state": "ok"}
+        return dict(rec)
+
+
+def clear_account_state(uid: str) -> None:
+    """重登/刷新成功后清除失效标记（磁盘同步清，避免 _load 再读回旧状态）。"""
+    with _lock:
+        _cache.pop(_rt_key(uid), None)
+        try:
+            data = read_json(STATE_FILE, {})
+            if isinstance(data, dict):
+                data.pop(_rt_key(uid), None)
+                write_json(STATE_FILE, data, backup=True)
+        except (OSError, ValueError):
+            pass
+
 
 def _load() -> None:
     """每次都读盘：refresh-accounts.py 是独立进程，它写的吊销状态必须能被面板看到。
@@ -102,6 +169,7 @@ def probe_account(uid: str, token: str) -> dict[str, Any]:
     """
     _load()  # 每次都读盘，外部保活脚本的吊销状态才能及时生效
     now = time.time()
+    # rt: 前缀是刷新令牌状态，不与 AT 探测结果混用；探测结果按 uid 独立存放。
     with _lock:
         cached = _cache.get(uid) or {}
         if (cached.get("state") != "unknown"

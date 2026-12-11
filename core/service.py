@@ -116,6 +116,23 @@ class HubService:
                     r["health"] = "revoked"
                     r["error"] = "登录态已吊销，请重新登录"
                     r["ok"] = False
+                    # 按吊销来源区分两态：
+                    # - refreshToken 被吊销但 AT 未验证 → renew_dead，仍能跑量，不退出选号；
+                    # - 余额探测拿到真实 401 → auth_rejected，立即退出选号直到重登。
+                    uid = str(r.get("uid") or r.get("uidFull") or "")
+                    try:
+                        from . import health_probe as _hp
+                        rt_state = _hp.account_state(uid).get("state")
+                        if rt_state == "renew_dead":
+                            # 保活脚本判 RT 死，AT 仍可用；保留在选号池里跑量。
+                            r["ok"] = True
+                            r["error"] = "refreshToken 已失效，登录态到期前仍可用"
+                            r["health"] = "renew_dead"
+                        else:
+                            from . import workbuddy_native as _wn
+                            _wn.POOL.mark_auth_rejected(uid)
+                    except Exception:
+                        pass
                 else:
                     r["health"] = result.get("state", "unknown") if result else "unknown"
         except Exception:

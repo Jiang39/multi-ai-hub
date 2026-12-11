@@ -92,12 +92,12 @@ def fetch_credits(account: dict) -> dict:
         with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
             payload = json.loads(resp.read().decode("utf-8", "ignore"))
     except urllib.error.HTTPError as exc:
-        return {"ok": False, "error": f"HTTP {exc.code}"}
+        return {"ok": False, "state": "error", "error": f"HTTP {exc.code}"}
     except Exception as exc:  # 网络错误、超时
-        return {"ok": False, "error": type(exc).__name__}
+        return {"ok": False, "state": "error", "error": type(exc).__name__}
 
     if payload.get("code") not in (0, None):
-        return {"ok": False, "error": str(payload.get("msg"))[:60]}
+        return {"ok": False, "state": "error", "error": str(payload.get("msg"))[:60]}
 
     data = payload.get("data") or {}
     packages = []
@@ -118,8 +118,16 @@ def fetch_credits(account: dict) -> dict:
     from decimal import Decimal
     total = money(sum((Decimal(str(p["total"])) for p in packages), Decimal(0)))
     remain = money(sum((Decimal(str(p["remain"])) for p in packages), Decimal(0)))
+    # 四态：ok=真实积分；no_packages=上游成功返回但没有积分包（不等于余额 0，
+    # 可能是新号未开通计费/本区间无请求）；error=查询失败。面板据此显示不同文案，
+    # 不再把「未返回」伪装成 0。
+    if not packages:
+        state = "no_packages"
+    else:
+        state = "ok"
     return {
         "ok": True,
+        "state": state,
         "total": total,
         "remain": remain,
         "used": money(max(total - remain, 0.0)),
@@ -200,7 +208,11 @@ def credits_by_uid() -> dict[str, float | None]:
             for r in collect():
                 uid = str(r.get("uidFull") or "")
                 if uid:
-                    out[uid] = float(r["remain"]) if r.get("ok") and isinstance(r.get("remain"), (int, float)) else None
+                    # no_packages = 上游未返回积分包，不是余额 0：按未知处理，
+                    # 避免余额加权把「无数据」当成穷号而饿死。
+                    usable = (r.get("ok") and r.get("state") in (None, "ok")
+                              and isinstance(r.get("remain"), (int, float)))
+                    out[uid] = float(r["remain"]) if usable else None
         except Exception:
             out = {}
         with _BALANCE_LOCK:

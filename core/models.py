@@ -59,6 +59,7 @@ class Credits:
     detail: str = ""                  # 钱包分段/有效期等说明
     ok: bool = True
     error: str = ""
+    state: str = "ok"   # ok | no_packages | error（无余额 / 查询失败与真实 0 分开）
 
 
 @dataclass
@@ -114,6 +115,7 @@ def credits_to_dict(c: Credits) -> dict[str, Any]:
         "detail": c.detail,
         "ok": c.ok,
         "error": c.error,
+        "state": getattr(c, "state", "ok" if c.ok else "error"),
     }
 
 

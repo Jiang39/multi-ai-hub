@@ -127,10 +127,24 @@ def install(result: dict[str, Any], label: str = "") -> dict[str, Any]:
     if isinstance(hp_data, dict) and uid in hp_data:
         hp_data.pop(uid, None)
         write_json(HEALTH_FILE, hp_data, backup=True)
+    # 重登成功本身就是 refresh token 链路被重新证明：必须撤掉旧的 renew_dead /
+    # auth_rejected 标记，否则面板一直显示需重登，且旧标记会继续把号排除在选号外。
+    try:
+        from . import health_probe
+        # 只清状态：force_refresh 会额外打一次上游余额接口，登录路径不该阻塞在该请求上。
+        health_probe.clear_account_state(uid)
+        with health_probe._lock:
+            health_probe._cache.pop(uid, None)
+            health_probe._persist()
+    except Exception:
+        pass
 
     # 热加载：POOL 下一次 pick 会 _scan()；强制刷新以立即生效
     try:
         import core.workbuddy_native as wn
+        # 重登换新凭证后必须同时撤掉进程内 auth_rejected 集合，否则 _scan 重新
+        # 载入账号后 pick 仍会因旧标记过滤掉它（新号反代始终 503）。
+        wn.POOL.unmark_auth_rejected(uid)
         wn.POOL._scan(force=True)
     except Exception:
         pass

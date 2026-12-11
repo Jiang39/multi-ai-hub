@@ -227,6 +227,13 @@ def _sync_one_client_session(sg: Any, client: dict[str, Any],
                         pa[k] = cauth[k]
                 pool["auth"] = pa
                 _atomic_write_json(pool_path, pool)
+                # 新令牌覆盖旧凭证时同步清除旧吊销标记，避免刚同步的号继续被排除
+                try:
+                    from . import health_probe, workbuddy_native
+                    health_probe.clear_account_state(uid)
+                    workbuddy_native.POOL.unmark_auth_rejected(uid)
+                except Exception:
+                    pass
                 report["synced"].append(f"pool:{short}")
             else:
                 report["skipped"].append(f"pool:{short}(已是最新)")

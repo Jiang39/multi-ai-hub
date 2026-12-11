@@ -97,6 +97,8 @@
   "lowBalanceThreshold": 200,
   "retryOnRateLimit": true,
   "rateLimitCooldownMs": 60000,
+  "rateLimitBackoffBaseMs": 1000,
+  "rateLimitBackoffMaxMs": 60000,
   "authFailureCooldownMs": 300000,
   "quotaCapture": false,
   "contentRescueMemory": false,

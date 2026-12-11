@@ -77,10 +77,16 @@ class WorkBuddyAdapter(PlatformAdapter):
             # uid 唯一；uin 只在双方都非空时作为补充匹配，避免空 uin 互相误配。
             if uid == account.uid or (account.uin and str(r.get("uin") or "") == account.uin):
                 ok = bool(r.get("ok"))
+                state = str(r.get("state") or ("ok" if ok else "error"))
                 return Credits(
-                    ok=ok, remain=float(r.get("remain") or 0), total=float(r.get("total") or 0),
-                    used=float(r.get("used") or 0),
-                    detail=f"{r.get('name')} · {r.get('source')}", error="" if ok else "余额查询失败",
+                    ok=ok,
+                    # None 表示「上游未返回数值」，不能压成 0 冒充真实余额。
+                    remain=float(r["remain"]) if state == "ok" and r.get("remain") is not None else None,
+                    total=float(r["total"]) if state == "ok" and r.get("total") is not None else None,
+                    used=float(r["used"]) if state == "ok" and r.get("used") is not None else None,
+                    detail=f"{r.get('name')} · {r.get('source')}",
+                    error="" if ok else str(r.get("error") or "余额查询失败"),
+                    state=state,
                 )
         return Credits(ok=False, error="账号不在池中")
 
