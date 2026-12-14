@@ -63,8 +63,22 @@ class HubService:
                 ))
         return out
 
-    def snapshot_credits(self) -> dict[str, Any]:
-        """聚合额度 + 签到今日入账 + 写每日快照。面板 /api/overview 用。"""
+    def snapshot_credits(self, force: bool = False) -> dict[str, Any]:
+        """聚合额度 + 签到今日入账 + 写每日快照。面板 /api/overview 用。
+
+        force=True（面板手动刷新）清掉余额短缓存，确保拿到最新数据。
+        """
+        if force:
+            try:
+                from . import workbuddy_data as _wd
+                with _wd._BALANCE_LOCK:
+                    _wd._BALANCE_CACHE, _wd._BALANCE_AT = {}, 0.0
+                # 适配器 _collect_cache 与余额缓存一起清，避免刷新仍取 15s 旧值。
+                from adapters import workbuddy as _wa
+                with _wa._COLLECT_LOCK:
+                    _wa._COLLECT_CACHE, _wa._COLLECT_AT = [], 0.0
+            except Exception:
+                pass
         try:
             per_acct = wb_module().per_account_today()
         except Exception:
@@ -82,6 +96,18 @@ class HubService:
                 c = Credits(ok=False, error=safe_error(exc))
             # remain/total 为 None 时如实传 None（面板显示「—」），不填 0 冒充无余额
             row = {**account_to_dict(acct), **credits_to_dict(c)}
+            # 暂停反代的账号在面板标记，前端据此不计入总剩余；选号侧用同一口径排除。
+            try:
+                from . import workbuddy_native as _wn
+                from .adapter import read_json as _read_json
+                _cfg = _read_json(_wn.GW_CONFIG, {})
+                row["paused"] = bool(_wn.is_account_paused(
+                    _wn.Credential(uid=acct.uid, uin=getattr(acct, "uin", ""),
+                                   nickname=acct.label, access_token="", refresh_token=None,
+                                   expires_at=None, refresh_expires_at=None,
+                                   domain=None, enterprise_id=None), _cfg))
+            except Exception:
+                row["paused"] = False
             flow = per_acct.get(acct.label) or {}
             row["gained_today"] = flow.get("gained", 0.0)
             row["spent_today"] = flow.get("spent", 0.0)
@@ -404,3 +430,37 @@ class HubService:
         SIGNIN_LOG.parent.mkdir(parents=True, exist_ok=True)
         with SIGNIN_LOG.open("a", encoding="utf-8") as f:
             f.write(json.dumps(item, ensure_ascii=False) + "\n")
+
+
+# --- 反代暂停名单（只影响选号/总剩余统计，不影响签到与续期） ---------------
+def paused_accounts() -> list[str]:
+    from . import workbuddy_native as _wn
+    cfg = read_json(_wn.GW_CONFIG, {})
+    return [str(x) for x in (cfg.get("pausedAccounts") or []) if isinstance(x, str) and x.strip()]
+
+
+def set_account_paused(identifier: str, paused: bool) -> dict[str, Any]:
+    """把账号加入/移出暂停名单。identifier 用面板行里的 uid（完整 uid）。"""
+    from . import workbuddy_native as _wn
+    ident = str(identifier or "").strip()
+    if not ident:
+        return {"ok": False, "error": "缺少账号标识"}
+    cfg = read_json(_wn.GW_CONFIG, {})
+    cur = [str(x) for x in (cfg.get("pausedAccounts") or []) if isinstance(x, str) and x.strip()]
+    # 移除所有会匹配到该账号的条目：名单里可能早期存的是 uid 前缀/uin/昵称，
+    # 面板传来的是完整 uid，精确字符串比较会漏掉，导致「恢复」按钮无效。
+    # 前缀匹配与 is_account_paused 保持一致（uid 前 8 位）。
+    key = ident.lower()
+
+    def matches(entry: str) -> bool:
+        e = entry.lower()
+        return (e == key or key.startswith(e) or e.startswith(key[:8])
+                or key[:8].startswith(e))
+
+    cur = [x for x in cur if not matches(x)]
+    if paused:
+        cur.append(ident)
+    cfg["pausedAccounts"] = cur
+    write_json(_wn.GW_CONFIG, cfg, backup=True)
+    return {"ok": True, "pausedAccounts": cur,
+            "paused": paused, "identifier": ident}

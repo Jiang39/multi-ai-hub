@@ -113,6 +113,67 @@ class RefreshWriteBackTests(unittest.TestCase):
             self.assertEqual(pool.refreshed["u1"], "new")
 
 
+class RefreshLockTests(unittest.TestCase):
+    def test_stale_takeover_is_mutually_exclusive(self):
+        """过期锁接管也只允许一个持锁者，不能 A/B 同时刷新同一个 RT。"""
+        from core import refresh_lock as rl
+        with tempfile.TemporaryDirectory() as td:
+            with mock.patch.object(rl, "LOCK_DIR", Path(td) / "locks"):
+                p = rl._lock_path("u1")
+                p.mkdir(parents=True)
+                (p / "owner.json").write_text(
+                    json.dumps({"pid": 1, "token": "old", "at": 0}), encoding="utf-8")
+                self.assertTrue(rl.acquire("u1"))
+                self.assertFalse(rl.acquire("u1"), "刚接管的锁不允许第二个持有者")
+                rl.release("u1")
+
+    def test_cross_process_lock_exclusive_and_release(self):
+        from core import refresh_lock as rl
+        with tempfile.TemporaryDirectory() as td:
+            with mock.patch.object(rl, "LOCK_DIR", Path(td) / "locks"):
+                self.assertTrue(rl.acquire("u1"))
+                self.assertFalse(rl.acquire("u1"), "同一 uid 第二个进程不能同时拿到锁")
+                rl.release("u1")
+                self.assertTrue(rl.acquire("u1"), "释放后应可重新获取")
+                rl.release("u1")
+
+
+class StartupRejectRestoreTests(unittest.TestCase):
+    def test_scan_restores_auth_rejected_from_disk(self):
+        with _TempState():
+            hp.mark_auth_rejected("u1", "gateway401")
+            with tempfile.TemporaryDirectory() as td:
+                p = Path(td) / "pool-u1.info"
+                p.write_text(json.dumps({"account": {"uid": "u1", "uin": "u1", "nickname": "N"},
+                                         "auth": {"accessToken": "t", "refreshToken": "r"}}),
+                             encoding="utf-8")
+                cfg = Path(td) / "cfg.json"
+                cfg.write_text(json.dumps({"accounts": {"extraFiles": [str(p)]}}), encoding="utf-8")
+                pool = wn.AccountPool()
+                with mock.patch.object(wn, "GW_CONFIG", cfg), \
+                     mock.patch.object(wd, "credits_by_uid", return_value={}):
+                    pool._scan(force=True)
+                self.assertIn("u1", pool.auth_rejected, "重启后应从磁盘恢复 auth_rejected")
+                self.assertIsNone(pool.pick(), "被拒绝账号不应参与选号")
+
+
+class PausedAccountTests(unittest.TestCase):
+    def test_is_account_paused_by_prefix_and_pick_excludes(self):
+        cred = wn.Credential(uid="efcb3ecd-full", uin="", nickname="jwp",
+                             access_token="t", refresh_token=None, expires_at=None,
+                             refresh_expires_at=None, domain=None, enterprise_id=None)
+        cfg = {"pausedAccounts": ["efcb3ecd"]}
+        self.assertTrue(wn.is_account_paused(cred, cfg))
+        self.assertFalse(wn.is_account_paused(cred, {"pausedAccounts": []}))
+        pool = wn.AccountPool()
+        pool.credentials = [cred]
+        pool.scanned_at = wn.now_ms()
+        with mock.patch.object(wn, "_load_cfg", return_value=cfg), \
+             mock.patch.object(wd, "credits_by_uid", return_value={}), \
+             mock.patch.object(pool, "_scan"):
+            self.assertIsNone(pool.pick())
+
+
 class BalanceWeightedStickyTests(unittest.TestCase):
     def test_sticky_uses_balance_weight_not_hash_shortcut(self):
         """固定会话也必须按余额加权：富号多消耗，低余额号(200 保护)不选中。

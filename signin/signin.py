@@ -2693,6 +2693,19 @@ def main(argv=None):
         emit({"result": "ERROR", "report": "命令行参数无效：%s" % e, "needs_attention": True},
              args[0] if args else "auto")
         return 2
+    # 定时签到/成长任务加启动抖动，避免整点集中批量调用触发上游风控（11140）。
+    # 默认对 silent 类命令生效（计划任务）；需要立即执行的调用方（面板手动签到、
+    # 新号登录自动签到）显式传 WB_SIGNIN_JITTER_S=0 关闭。
+    if str(action).startswith("silent"):
+        try:
+            import os as _os
+            import random as _random
+            import time as _time
+            jitter = float(_os.environ.get("WB_SIGNIN_JITTER_S", "600"))
+            if jitter > 0:
+                _time.sleep(_random.uniform(0, jitter))
+        except Exception:
+            pass
     try:
         return _run(action, account, source, force)
     except AuthError as e:

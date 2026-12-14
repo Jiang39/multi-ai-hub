@@ -27,11 +27,12 @@ def _wb_module():
     return wd
 
 
-# wb.collect() 要 2.3 秒（6 个号逐个查官方接口），一次面板请求里会被调用 7 次。
-# 用短 TTL 缓存：首次查一次，后续复用，整页从 ~17s 降到 ~3s。
+# 一次面板请求里 collect() 会被调用多次；短 TTL 缓存避免重复批量查询。
+# 从 8s 延长到 15s：降低共用出口下的批量查询密度（11140 风控）。
+# 注意：手动刷新在 TTL 内也可能复用缓存；若要强制刷新需显式清缓存。
 _COLLECT_CACHE: list[dict[str, Any]] = []
 _COLLECT_AT = 0.0
-COLLECT_TTL = 8.0
+COLLECT_TTL = 15.0
 _COLLECT_LOCK = __import__("threading").Lock()
 
 

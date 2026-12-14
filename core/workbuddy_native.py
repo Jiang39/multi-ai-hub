@@ -209,6 +209,21 @@ def _signin_name(uid: str) -> str:
 
 
 # ---------------------------------------------------------------- 账号池
+def is_account_paused(c: "Credential", cfg: dict[str, Any] | None = None) -> bool:
+    """判断账号是否在反代暂停名单（只影响选号/统计，不影响签到续期）。
+
+    pausedAccounts 里可写 uid 前缀、完整 uid、uin 或昵称，大小写不敏感。
+    面板与网关选号共用本函数，保证「暂停」口径一致。
+    """
+    cfg = cfg if cfg is not None else _load_cfg()
+    paused = {str(raw).strip().lower() for raw in (cfg.get("pausedAccounts") or [])
+              if isinstance(raw, str) and str(raw).strip()}
+    if not paused:
+        return False
+    vals = (c.uid, c.uid[:8], c.uin, c.nickname)
+    return any(v and str(v).lower() in paused for v in vals)
+
+
 @dataclass
 class Credential:
     uid: str
@@ -298,6 +313,16 @@ class AccountPool:
             if old.get(uid) and old[uid] != cred.access_token:
                 self.refreshed.pop(uid, None)
         self.credentials = list(by_uid.values())
+        # 从磁盘恢复 auth_rejected：进程重启后内存集合是空的，若不恢复，
+        # 上次运行标记的「已被上游明确拒绝」号会在重启后重新被选中并立刻 401。
+        # 取并集（不删除）：磁盘状态由重登/刷新成功显式清除，那时也会同步清内存集合。
+        try:
+            from . import health_probe as _hp
+            for uid in by_uid:
+                if _hp.account_state(uid).get("state") == "auth_rejected":
+                    self.auth_rejected.add(uid)
+        except Exception:
+            pass
         # 从 ratelimit.json 恢复账号级冷却（含 401 失效标记），避免重启后重复命中失效账号。
         # write() 以 uin 作为 accounts 的 key，这里映射回 pick() 使用的 uid。
         uin_to_uid = {c.uin: c.uid for c in by_uid.values() if c.uin}
@@ -477,7 +502,10 @@ class AccountPool:
             # access token 已被上游明确拒绝的号完全退出选号（等价禁用，但保留
             # 凭证等重登覆盖）；renew_dead 仍可选号跑量，不在这里排除。
             rejected = getattr(self, "auth_rejected", None) or set()
-            lst = [c for c in self.credentials if c.uid not in rejected]
+            # 反代暂停名单：只影响选号，不影响签到/续期/余额展示。
+            # 配置里写 uid 前缀、完整 uid、uin 或昵称均可；用于临时停用被风控的号。
+            lst = [c for c in self.credentials
+                   if c.uid not in rejected and not is_account_paused(c, cfg)]
             if not lst:
                 return None
             if preferred:
@@ -567,12 +595,67 @@ class AccountPool:
             updated = next((x for x in self.credentials if x.uid == c.uid), None)
             return updated or c
 
+        # 跨进程锁：同一 uid 只允许一个进程（网关 / 保活脚本）刷新。
+        # 拿不到说明 refresh-accounts.py 正在刷；等它写完，回读磁盘新令牌，
+        # 绝不拿旧 RT 再打上游（那正是 12153 整链吊销的触发条件）。
+        from . import refresh_lock
         try:
-            return self._refresh_once(c)
+            with refresh_lock.guard(c.uid) as got:
+                if got:
+                    return self._refresh_once(c)
+                # 拿不到锁：等对方写完并回读磁盘新令牌；仍失败则短等重试拿锁，
+                # 超时才放弃本轮刷新（不拿旧 RT 重放）。
+                deadline = time.time() + 8
+                while True:
+                    updated = self._reload_token_from_disk(c)
+                    if updated:
+                        return updated
+                    if time.time() >= deadline:
+                        return None
+                    time.sleep(0.5)
+                    if refresh_lock.acquire(c.uid):
+                        try:
+                            return self._refresh_once(c)
+                        finally:
+                            refresh_lock.release(c.uid)
         finally:
             with self.lock:
                 self._refresh_flights.pop(c.uid, None)
                 flight.set()
+
+    def _reload_token_from_disk(self, c: Credential) -> Credential | None:
+        """别的进程刚刷新完时，从来源池文件回读新令牌并更新内存。
+
+        只在磁盘 RT 与当前不同、且到期时间不早于内存时才采用，避免用旧链回退。
+        """
+        path = getattr(c, "source_path", None)
+        if not path:
+            return None
+        try:
+            data = json.loads(Path(path).read_text(encoding="utf-8-sig"))
+            auth = data.get("auth") or {}
+            disk_rt = str(auth.get("refreshToken") or "")
+            disk_at = str(auth.get("accessToken") or "")
+            if not disk_rt or not disk_at:
+                return None
+            if disk_rt == (c.refresh_token or "") and disk_at == c.access_token:
+                return None  # 对方还没写完
+            disk_exp = auth.get("refreshExpiresAt")
+            if isinstance(disk_exp, (int, float)) and c.refresh_expires_at and disk_exp < c.refresh_expires_at:
+                return None  # 磁盘更旧，不回退
+            updated = Credential(**{**c.__dict__,
+                                    "access_token": disk_at, "refresh_token": disk_rt,
+                                    "expires_at": auth.get("expiresAt") if isinstance(auth.get("expiresAt"), (int, float)) else c.expires_at,
+                                    "refresh_expires_at": int(disk_exp) if isinstance(disk_exp, (int, float)) else c.refresh_expires_at})
+            with self.lock:
+                self.refreshed[c.uid] = disk_at
+                for i, item in enumerate(self.credentials):
+                    if item.uid == c.uid:
+                        self.credentials[i] = updated
+            self.unmark_auth_rejected(c.uid)
+            return updated
+        except Exception:
+            return None
 
     @staticmethod
     def _write_back_token(c: Credential, token: str, new_rt: str,

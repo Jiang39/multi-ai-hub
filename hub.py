@@ -605,8 +605,11 @@ PAGE = r"""<!DOCTYPE html>
             font-size:13px; font-weight:600; flex-shrink:0; }
   .acct-name { font-size:13px; font-weight:600; }
   .acct-uin { font-size:11px; color:var(--subtle); font-variant-numeric:tabular-nums; }
-  .edit { margin-left:auto; cursor:pointer; color:var(--subtle); font-size:14px; line-height:1; padding:2px 4px; border-radius:4px; }
+  .edit { cursor:pointer; color:var(--subtle); font-size:14px; line-height:1; padding:2px 4px; border-radius:4px; }
   .edit:hover { color:var(--brand); background:#eef2ff; }
+  .pause-btn { margin-left:auto; cursor:pointer; font-size:11px; line-height:1; padding:3px 8px;
+               border:1px solid var(--border); border-radius:6px; background:#fff; color:var(--muted); }
+  .pause-btn:hover { color:var(--brand); border-color:var(--brand); }
   .acct-value { font-size:22px; font-weight:650; letter-spacing:-.4px; margin-top:13px; font-variant-numeric:tabular-nums; }
   .acct-value span { font-size:12px; color:var(--muted); font-weight:400; }
   .bar { height:5px; background:#eef0f3; border-radius:3px; margin-top:10px; overflow:hidden; }
@@ -700,6 +703,14 @@ async function editAlias(key, current) {
     renderAll();
   } catch(e) { alert('保存备注失败: '+e); }
 }
+async function togglePause(uid, paused) {
+  try {
+    const r = await (await fetch('/api/pause', {method:'POST', headers:{'content-type':'application/json'},
+      body: JSON.stringify({uid, paused})})).json();
+    if (!r.ok) throw new Error(r.error || '保存失败');
+    await load();
+  } catch(e) { alert('暂停反代设置失败: '+e); }
+}
 function avatar(name, key) {
   const idx = [...String(key)].reduce((a,c)=>a+c.charCodeAt(0),0) % PALETTE.length;
   const text = (aliasOf(key,name) || '?').trim().slice(0,1).toUpperCase();
@@ -716,7 +727,7 @@ function renderCredits(data) {
   });
   // 四态：ok=真实积分、no_packages=上游未返回积分包（不等于 0）、
   // error=查询失败、unknown=本地没有数值。汇总只对 ok 求和，避免把未知当 0。
-  const ok = rows.filter(r => r.ok && r.state === 'ok' && typeof r.remain === 'number' && isFinite(r.remain));
+  const ok = rows.filter(r => !r.paused && r.ok && r.state === 'ok' && typeof r.remain === 'number' && isFinite(r.remain));
   const remain = ok.reduce((s,r)=>s+r.remain,0);
   const u = data.usage || {};
   document.getElementById('meta').textContent = '更新于 ' + data.at + ' · 手动刷新';
@@ -725,13 +736,16 @@ function renderCredits(data) {
   ].map(([label,value]) => `<div class="kpi"><div class="kpi-label">${label}</div><div class="kpi-value">${value}</div></div>`).join('');
   document.getElementById('accounts').innerHTML = rows.map(r => {
     const key = r.key || r.platform + ':' + r.uid;
+    const pauseBtn = `<button class="pause-btn" title="${r.paused?'恢复反代':'暂停反代（积分不计入总剩余）'}" onclick="togglePause('${r.uid}', ${r.paused?'false':'true'})">${r.paused?'▶ 恢复':'⏸ 暂停'}</button>`;
     const head = `<div class="acct-head">${avatar(r.label,key)}
         <div><div class="acct-name">${aliasOf(key,r.label||r.uid)}</div><div class="acct-uin">${r.uin||r.uid||''}</div></div>
         <span class="edit" title="备注名" onclick="editAlias('${key}', '${(r.label||'').replace(/'/g,"")}')">✎</span>
+        ${pauseBtn}
       </div>`;
-    if (r.health === 'revoked') return `<div class="acct">${head}<div class="err" style="margin-top:12px">登录态已吊销，请重新登录</div><div class="panel-note">本地令牌未过期不代表上游会话有效，需客户端重新登录</div></div>`;
-    if (!r.ok) return `<div class="acct">${head}<div class="err" style="margin-top:12px">${r.error||'查询失败'}</div></div>`;
-    if (r.state === 'no_packages') return `<div class="acct">${head}<div class="acct-value" style="font-size:14px;font-weight:500;color:var(--muted)">— 上游未返回积分</div><div class="panel-note">接口成功但未返回积分包；可能本区间无请求或账号未开通计费，不代表余额为 0</div></div>`;
+    const pausedNote = r.paused ? `<div class="panel-note" style="color:var(--warn)">已暂停反代，积分不计入总剩余</div>` : '';
+    if (r.health === 'revoked') return `<div class="acct">${head}<div class="err" style="margin-top:12px">登录态已吊销，请重新登录</div><div class="panel-note">本地令牌未过期不代表上游会话有效，需客户端重新登录</div>${pausedNote}</div>`;
+    if (!r.ok) return `<div class="acct">${head}<div class="err" style="margin-top:12px">${r.error||'查询失败'}</div>${pausedNote}</div>`;
+    if (r.state === 'no_packages') return `<div class="acct">${head}<div class="acct-value" style="font-size:14px;font-weight:500;color:var(--muted)">— 上游未返回积分</div><div class="panel-note">接口成功但未返回积分包；可能本区间无请求或账号未开通计费，不代表余额为 0</div>${pausedNote}</div>`;
     const hasRemain = typeof r.remain === 'number' && isFinite(r.remain);
     const hasTotal = typeof r.total === 'number' && isFinite(r.total) && r.total > 0;
     const hasUsed = typeof r.used === 'number' && isFinite(r.used);
@@ -752,6 +766,7 @@ function renderCredits(data) {
       ${hasTotal ? `<div class="bar"><i style="width:${pct.toFixed(1)}%;background:${color}"></i></div>` : ''}
       <div class="acct-foot">${foot}</div>
       ${flow}
+      ${pausedNote}
     </div>`;
   }).join('');
   const us = CACHE.usage || u;
@@ -869,9 +884,10 @@ function closeLogin() {
   if (loginTimer) { clearInterval(loginTimer); loginTimer = null; }
   loginState = '';
 }
-async function load() {
+async function load(force) {
+  const overviewUrl = force ? '/api/overview?force=1' : '/api/overview';
   const [overview, models, usage] = await Promise.all([
-    fetch('/api/overview',{cache:'no-store'}).then(r=>r.json()),
+    fetch(overviewUrl,{cache:'no-store'}).then(r=>r.json()),
     fetch('/api/models',{cache:'no-store'}).then(r=>r.json()),
     fetch('/api/usage',{cache:'no-store'}).then(r=>r.json()),
   ]);
@@ -886,7 +902,7 @@ async function manualRefresh() {
   btn.disabled = true; btn.textContent = '↻ 刷新中…';
   meta.textContent = '正在查询各账号余额…';
   try {
-    await load();  // renderCredits 会把 meta 写成「更新于 … · 手动刷新」
+    await load(true);  // 强制清余额短缓存，拿最新数据
     meta.textContent = '✓ 已刷新 · ' + (CACHE.overview?.at || '') + ' · 手动刷新';
   } catch(e) {
     meta.textContent = '刷新失败: ' + e;
@@ -998,7 +1014,8 @@ class PanelHandler(LocalOnlyMixin, BaseHTTPRequestHandler):
             except (ConnectionAbortedError, ConnectionResetError, BrokenPipeError, OSError):
                 pass
         elif path == "/api/overview":
-            self._json(self.svc.snapshot_credits())
+            force = "force=1" in urlparse(self.path).query
+            self._json(self.svc.snapshot_credits(force=force))
         elif path == "/api/status":
             self._json(self.svc.status())
         elif path == "/api/usage":
@@ -1088,6 +1105,12 @@ class PanelHandler(LocalOnlyMixin, BaseHTTPRequestHandler):
             if data is None:
                 return
             self._json(self.svc.set_alias(str(data.get("key", "")), str(data.get("value", ""))))
+        elif path == "/api/pause":
+            data = self._read_body()
+            if data is None:
+                return
+            from core.service import set_account_paused
+            self._json(set_account_paused(str(data.get("uid", "")), bool(data.get("paused"))))
         elif path == "/api/login/start":
             from core import device_login
             self._json(device_login.start())
@@ -1119,8 +1142,11 @@ class PanelHandler(LocalOnlyMixin, BaseHTTPRequestHandler):
             def _run_checkin():
                 status = {"ok": False, "result": "ERROR", "report": "未执行", "at": int(_t.time() * 1000)}
                 try:
+                    # 面板手动签到必须立即执行：显式关闭计划任务的随机启动抖动。
+                    import os as _os
+                    env = {**_os.environ, "WB_SIGNIN_JITTER_S": "0"}
                     p = subprocess.run([sys.executable, str(script), "silent"],
-                                       cwd=str(ROOT), timeout=600,
+                                       cwd=str(ROOT), timeout=600, env=env,
                                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                        check=False)
                     # silent 报告格式：[YYYY-MM-DD HH:MM:SS] {json}，只取本次新增部分

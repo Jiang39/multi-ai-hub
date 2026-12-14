@@ -154,14 +154,14 @@ def signin_names() -> dict[str, str]:
 
 
 def collect() -> list[dict]:
-    # 有界并发查余额：串行逐个查 12 个号要 ~5s，面板首次刷新体验很差。
-    # 8 路让 12 个号分两批完成（~0.8s）；余额是轻量只读接口，与触发过风控的
-    # 高频大 token chat 请求不同，8 路瞬时密度可控。executor.map 保序，
+    # 并发降到 4：13 个号共用同一出口 IP，8 路瞬时批量查询会放大上游风控信号
+    # （GitHub workbuddy2api-panel #383 实测多号共用出口会被 11140 连坐）。
+    # 面板手动刷新略慢（两批 ~1.6s），但更安全。executor.map 保序，
     # 返回值顺序与 load_accounts() 一致，面板排序不受影响。
     from concurrent.futures import ThreadPoolExecutor
     names = signin_names()
     accounts = load_accounts()
-    with ThreadPoolExecutor(max_workers=8) as pool:
+    with ThreadPoolExecutor(max_workers=4) as pool:
         infos = list(pool.map(fetch_credits, accounts))
     rows = []
     for account, info in zip(accounts, infos):
@@ -179,11 +179,12 @@ def collect() -> list[dict]:
     return rows
 
 
-# 选号用的余额快照：collect() 每次查 12 个号约 1s，不能每次 pick 都调。
-# 60s TTL 缓存，失败项记 None（未知），不惩罚也不参与加权。
+# 选号用的余额快照：collect() 每次查 13 个号约 1.6s（4 路并发），不能每次 pick 都调。
+# 120s TTL 缓存（从 60s 延长）：降低批量查询密度，减少共用出口下的风控信号；
+# 失败项记 None（未知），不惩罚也不参与加权。
 _BALANCE_CACHE: dict[str, float | None] = {}
 _BALANCE_AT = 0.0  # >0 表示至少加载过一次；空结果也要按 TTL 缓存，避免全失败时每次重查
-_BALANCE_TTL = 60.0
+_BALANCE_TTL = 120.0
 _BALANCE_LOCK = __import__("threading").Lock()
 _BALANCE_FETCHING = False  # 单飞：缓存过期时只让一个线程执行 collect()
 
@@ -803,6 +804,23 @@ def model_usage() -> dict:
     # 设备授权登录的新号可能没有 uin（上游 account 接口不返回），此时用 uid
     # 兜底，否则这些号在限流矩阵里完全消失——面板看起来像没纳管。
     accounts: set[str] = set()
+    acct_uid: dict[str, str] = {}   # uin/uid 展示键 -> 完整 uid
+    # 反代暂停的账号不展示在限流矩阵：它们不承载请求，限流状态无意义。
+    # 用 uid 前缀 / uin 匹配，口径与网关选号 is_account_paused 一致。
+    paused_keys: set[str] = set()
+    try:
+        from . import workbuddy_native as _wn
+        _cfg = json.loads(_wn.GW_CONFIG.read_text(encoding="utf-8-sig"))
+        for raw in (_cfg.get("pausedAccounts") or []):
+            if isinstance(raw, str) and raw.strip():
+                paused_keys.add(raw.strip().lower())
+    except Exception:
+        pass
+
+    def is_paused_account(acct: str, uid: str = "") -> bool:
+        vals = (acct, uid, uid[:8])
+        return any(v and str(v).lower() in paused_keys for v in vals)
+
     for key in live_models:
         accounts.add(key.split("|", 1)[0])
     for key in cooling_accounts:
@@ -815,6 +833,8 @@ def model_usage() -> dict:
             if not uin:
                 continue
             accounts.add(uin)
+            acct_uid[uin] = uid
+            acct_uid.setdefault(uid, uid)
             if uid and uid in signin_names_map:
                 uin_names[uin] = signin_names_map[uid]
             elif uin == uid and isinstance(acct.get("nickname"), str):
@@ -840,6 +860,9 @@ def model_usage() -> dict:
         fs = fslot(model)
         cells = []
         for acct in sorted(accounts):
+            # 暂停反代的账号不展示限流状态（不承载请求，状态无意义）
+            if is_paused_account(acct, acct_uid.get(acct, "")):
+                continue
             key = f"{acct}|{model}"
             lv = live_models.get(key)
             mod_until = int(lv.get("until") or 0) if lv else 0

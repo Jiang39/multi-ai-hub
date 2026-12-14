@@ -102,5 +102,6 @@
   "authFailureCooldownMs": 300000,
   "quotaCapture": false,
   "contentRescueMemory": false,
-  "contentRescueSkipOnFail": false
+  "contentRescueSkipOnFail": false,
+  "pausedAccounts": []
 }

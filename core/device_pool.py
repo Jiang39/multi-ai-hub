@@ -161,8 +161,10 @@ def _checkin_async(uid: str) -> None:
     """后台单账号签到；按 uid 定位账号，不受重名/改名影响。"""
     try:
         script = SIGNIN_DIR / "signin.py"
+        # 新号登录自动签到必须立即执行：显式关闭计划任务的随机启动抖动。
+        env = {**__import__("os").environ, "WB_SIGNIN_JITTER_S": "0"}
         subprocess.run([sys.executable, str(script), "silent", "--uid", uid],
                        cwd=str(ROOT), timeout=300, stdout=subprocess.DEVNULL,
-                       stderr=subprocess.DEVNULL, check=False)
+                       stderr=subprocess.DEVNULL, check=False, env=env)
     except Exception:
         pass
