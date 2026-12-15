@@ -662,8 +662,9 @@ PAGE = r"""<!DOCTYPE html>
   <div class="modal">
     <div class="panel-head"><span class="panel-title">登录新号（不影响已登录账号）</span>
       <span class="modal-x" onclick="closeLogin()">×</span></div>
-    <div class="panel-note" style="margin:12px 0">点击下方按钮打开官方登录页，用微信扫码或手机号验证码完成登录；本页会自动检测结果并加入账号池。</div>
-    <button id="login-open" onclick="openLoginUrl()" disabled>正在获取登录链接…</button>
+    <div class="panel-note" style="margin:12px 0">官方登录页会自动打开，扫码或输入验证码完成登录；本页会自动检测并加入账号池。若页面没有弹出，点下方备用链接。要连续登录多个号，再点顶部「＋ 登录新号」。</div>
+    <button id="login-open" onclick="loginStart()" disabled>正在获取登录链接…</button>
+    <a id="login-fallback" href="#" target="_blank" rel="noopener" style="display:none;margin-top:10px;color:#4f46e5">登录页未弹出？点这里打开</a>
     <div id="login-status" class="panel-note" style="margin-top:14px">准备中…</div>
   </div>
 </div>
@@ -719,8 +720,9 @@ function avatar(name, key) {
 let CACHE = {};
 function renderCredits(data) {
   CACHE.overview = data;
-  // 按余额从高到低排序
+  // 暂停反代的账号排到最后；其余按余额从高到低排序
   const rows = [...(data.accounts || [])].sort((a,b) => {
+    if (!!a.paused !== !!b.paused) return a.paused ? 1 : -1;
     const ar = typeof a.remain === 'number' ? a.remain : -1;
     const br = typeof b.remain === 'number' ? b.remain : -1;
     return br - ar;
@@ -840,49 +842,70 @@ async function manualCheckin() {
   btn.disabled = false;
 }
 // --- 设备授权登录：不退出桌面客户端，扫码/验证码新增账号 ---
-let loginState = '', loginTimer = null;
+// 用户看到的是单窗口；内部可为每次点击生成独立会话，连续登录多号互不覆盖。
+let loginSessions = [];  // {state, url, timer, done, installed}
+let pendingLogin = null; // 最近一次还没打开官方页的会话
+function loginStatus(text) {
+  const el = document.getElementById('login-status');
+  if (el) el.textContent = text;
+}
 async function loginStart() {
   document.getElementById('login-modal').style.display = 'flex';
   const btn = document.getElementById('login-open');
-  const st = document.getElementById('login-status');
-  btn.disabled = true; btn.textContent = '正在获取登录链接…'; st.textContent = '正在向 WorkBuddy 申请授权…';
+  const fallback = document.getElementById('login-fallback');
+  btn.disabled = true; btn.textContent = '正在获取登录链接…';
+  fallback.style.display = 'none';
+  loginStatus('正在向 WorkBuddy 申请授权…');
+  // 在用户手势同步栈里先开一个空白窗口；异步接口返回后再写 location。
+  // 若在 await 之后才 window.open()，慢接口超过浏览器的弹窗激活窗口就会被拦截。
+  let win = null;
+  try { win = window.open('', '_blank', 'noopener'); } catch(e) { /* 会被下面的备用链接兜住 */ }
   try {
     const d = await (await fetch('/api/login/start',{method:'POST'})).json();
-    if (d.error) { st.textContent = d.error; return; }
-    loginState = d.state;
-    btn.dataset.url = d.url; btn.disabled = false; btn.textContent = '打开官方登录页';
-    st.textContent = '登录链接已就绪。打开后在页面里扫码或输入手机号验证码，完成后本页会自动检测。';
-    if (loginTimer) clearInterval(loginTimer);
-    loginTimer = setInterval(loginPoll, 3000);
-  } catch(e) { st.textContent = '获取登录链接失败：' + e; }
+    if (d.error) { if (win) win.close(); btn.disabled = false; btn.textContent = '重试获取登录链接'; loginStatus(d.error); return; }
+    const s = {state:d.state, url:d.url, timer:null, done:false, installed:false};
+    loginSessions.push(s);
+    pendingLogin = s;
+    btn.disabled = false; btn.textContent = '再登一个号（顶部「＋ 登录新号」）';
+    loginStatus('已打开官方登录页，请扫码或输入验证码；完成后会自动加入账号池。');
+    fallback.href = d.url; fallback.style.display = 'inline-block';
+    if (win) { try { win.location.href = d.url; } catch(e) { fallback.click(); } }
+    else window.open(d.url, '_blank', 'noopener');
+    s.timer = setInterval(() => loginPoll(s), 3000);
+  } catch(e) { if (win) win.close(); btn.disabled = false; btn.textContent = '重试获取登录链接'; loginStatus('获取登录链接失败：' + e); }
 }
-function openLoginUrl() {
-  const url = document.getElementById('login-open').dataset.url;
-  if (url) window.open(url, '_blank', 'noopener');
-}
-async function loginPoll() {
-  if (!loginState) return;
-  const st = document.getElementById('login-status');
+async function loginPoll(s) {
+  if (s.done || !s.state) return;
   try {
-    const d = await (await fetch('/api/login/poll?state=' + encodeURIComponent(loginState))).json();
-    if (d.status === 'pending') { st.textContent = '等待登录完成…（请在打开的页面里扫码或输入验证码）'; return; }
-    if (d.status === 'error') { st.textContent = d.msg || '登录失败'; clearInterval(loginTimer); loginTimer = null; return; }
+    const d = await (await fetch('/api/login/poll?state=' + encodeURIComponent(s.state))).json();
+    if (d.status === 'pending') return;
+    if (d.status === 'error') {
+      // 旧会话过期/失败不再打扰用户：只停自己，不显示错误（用户可能已开新的登录页）
+      s.done = true;
+      if (s.timer) clearInterval(s.timer); s.timer = null;
+      if (pendingLogin === s) { pendingLogin = null; loginStatus('这次登录未完成，可点上方备用链接或顶部「＋ 登录新号」重试。'); }
+      return;
+    }
     if (d.status === 'ok') {
-      st.textContent = '登录成功，正在加入账号池…';
-      clearInterval(loginTimer); loginTimer = null;
+      s.done = true;
+      if (s.timer) clearInterval(s.timer); s.timer = null;
+      loginStatus('登录成功，正在加入账号池…');
       const ins = await (await fetch('/api/login/install',{method:'POST',headers:{'content-type':'application/json'},
         body:JSON.stringify({uid:d.uid, uin:d.uin, accessToken:d.accessToken, refreshToken:d.refreshToken,
           expiresIn:d.expiresIn, refreshExpiresIn:d.refreshExpiresIn, nickname:d.nickname})})).json();
-      if (ins.error) { st.textContent = '加入账号池失败：' + ins.error; return; }
-      st.textContent = '已加入账号池：' + (ins.name || ins.short) + '（' + ins.short + '）';
-      load();
+      s.installed = true;
+      if (ins.error) {
+        if (pendingLogin === s) loginStatus('加入账号池失败：' + ins.error);
+      } else {
+        if (pendingLogin === s) loginStatus('已加入账号池：' + (ins.name || ins.short));
+        load();
+      }
     }
-  } catch(e) { st.textContent = '轮询失败：' + e; }
+  } catch(e) { /* 轮询瞬断不打扰用户，下一轮再说 */ }
 }
 function closeLogin() {
   document.getElementById('login-modal').style.display = 'none';
-  if (loginTimer) { clearInterval(loginTimer); loginTimer = null; }
-  loginState = '';
+  // 后台轮询继续，不打断正在进行的登录。
 }
 async function load(force) {
   const overviewUrl = force ? '/api/overview?force=1' : '/api/overview';

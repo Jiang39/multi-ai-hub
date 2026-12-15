@@ -164,12 +164,23 @@ class HubService:
         except Exception:
             pass
 
+        # 今日收益算一次，usage 复用同一结果：原来 gains/usage 各算一遍，
+        # 重复读配置并重建别名映射，既慢又放大并发竞态。
+        gains = self.today_gains()
         return {
             "at": datetime.now(TZ_CN).strftime("%Y-%m-%d %H:%M:%S"),
             "accounts": rows,
-            "gains": self.today_gains(),
-            "usage": self.usage(),
+            "gains": gains,
+            "usage": self.usage(gains=gains),
         }
+
+    @staticmethod
+    def _paused_identifiers() -> set[str]:
+        """暂停反代的账号标识：汇总统计要剔除，单账号卡片仍显示自己的收支。"""
+        try:
+            return set(paused_accounts())
+        except Exception:
+            return set()
 
     def today_gains(self) -> dict[str, Any]:
         """今日签到收益 = WorkBuddy 签到日志（signin.log）+ 面板签到脚本日志。
@@ -178,16 +189,21 @@ class HubService:
         主动合并 data/signin.jsonl，避免手动/计划任务签到的收益被漏掉。
         """
         try:
-            g = wb_module().signin_gains()
+            g = wb_module().signin_gains(exclude=self._paused_identifiers())
             by_day = dict(g.get("by_day") or {})
         except Exception:
             by_day = {}
         # hub.py checkin / 手动签到写入的收益
         from decimal import Decimal
         by_day_dec = {k: Decimal(str(v or 0)) for k, v in by_day.items()}
+        from .workbuddy_data import _is_excluded
+        paused = self._paused_identifiers()
         for line in self._read_signin_log():
             d = str(line.get("at", ""))[:10]
             if not d or line.get("status") not in ("CLAIMED", "ALREADY", "OK"):
+                continue
+            if any(_is_excluded(str(line.get(k) or ""), paused)
+                   for k in ("uid", "label", "account")):
                 continue
             try:
                 gained = Decimal(str(line.get("gained") or 0))
@@ -199,12 +215,15 @@ class HubService:
         return {"today": money(by_day_dec.get(today, Decimal(0))),
                 "byDay": {k: money(v) for k, v in by_day_dec.items()}}
 
-    def usage(self) -> dict[str, Any]:
-        """近 7/30 天消耗与签到收益：WorkBuddy 网关日志。"""
+    def usage(self, gains: dict[str, Any] | None = None) -> dict[str, Any]:
+        """近 7/30 天消耗与签到收益：WorkBuddy 网关日志。
+
+        gains 由 snapshot_credits 算好后传入复用；单独调用 /api/usage 时才自算。
+        """
         try:
             wb = wb_module()
-            u = wb.usage_stats()
-            g = self.today_gains()  # 与面板今日签到同源
+            u = wb.usage_stats(exclude=self._paused_identifiers())
+            g = gains if gains is not None else self.today_gains()  # 与面板今日签到同源
             gb = g.get("byDay") or {}
             from decimal import Decimal
             g7 = money(sum((Decimal(str(v)) for d, v in gb.items() if self._within(d, 7)), Decimal(0)))

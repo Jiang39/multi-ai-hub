@@ -224,7 +224,108 @@ def credits_by_uid() -> dict[str, float | None]:
             _BALANCE_FETCHING = False
 
 
-def usage_stats() -> dict:
+def _excluded_accounts(exclude: set[str] | list[str] | None) -> set[str]:
+    out = {str(x).strip().lower() for x in (exclude or []) if str(x).strip()}
+    if out:
+        # 别名映射供 _is_excluded 使用；必须在这里加载，保证 usage_stats /
+        # signin_gains / 面板 data/signin.jsonl 合并三处口径一致，不依赖调用顺序。
+        _load_account_aliases()
+    return out
+
+
+def _is_excluded(name: str, exclude: set[str]) -> bool:
+    n = str(name or "").strip().lower()
+    if not n or not exclude:
+        return False
+    # 支持 uid 前缀 / 完整 uid / 账号名三种形式。
+    # 日志里 account= 可能是 nickname（如 pb），暂停名单存的是完整 uid；
+    # 靠 pool→uid 映射补齐（_account_aliases），调用方先准备好。
+    candidates = {n} | _account_aliases.get(n, set())
+    for e in exclude:
+        if not e:
+            continue
+        for c in candidates:
+            if c == e:
+                return True
+            # 前缀匹配只用于 uid（>=8 位）；短昵称做前缀会误伤
+            # （如昵称 3f 命中暂停 uid 前缀 3f14e0f1）。
+            if len(c) >= 8 and len(e) >= 8 and (c.startswith(e) or e.startswith(c)):
+                return True
+    return False
+
+
+# 日志账号名(nickname / uid 前缀) -> 对应 uid 集合，由 _load_account_aliases() 填充。
+# 只允许整 dict 原子替换，禁止原地 clear()：面板是多线程服务，读者无锁，
+# 原地清空会让并发请求读到半初始化的映射，暂停账号就会漏过滤。
+_account_aliases: dict[str, set[str]] = {}
+_ALIASES_LOCK = __import__("threading").Lock()
+_ALIASES_KEY: tuple | None = None
+
+
+def _aliases_source_key() -> tuple:
+    """池文件/签到快照的 mtime+size 签名，源文件不变就不重复建映射。"""
+    items = []
+    for path in sorted(POOL_FILES_DIR.glob("pool-*.info")):
+        try:
+            st = path.stat()
+            items.append((str(path), st.st_mtime_ns, st.st_size))
+        except OSError:
+            items.append((str(path), -1, -1))
+    try:
+        st = ACCOUNTS_FILE.stat()
+        items.append((str(ACCOUNTS_FILE), st.st_mtime_ns, st.st_size))
+    except OSError:
+        pass
+    return tuple(items)
+
+
+def _mask_uin(uin: str) -> str:
+    """UIN 在登录态/网关日志里可能显示为 190****2793 这类脱敏形式。"""
+    if len(uin) > 7 and uin.isdigit():
+        return f"{uin[:3]}****{uin[-4:]}"
+    return ""
+
+
+def _load_account_aliases() -> None:
+    """建立日志账号名到 uid 的映射，供暂停账号过滤使用。
+
+    网关日志 account= 来自 POOL.label()：nickname / uin / uid[:8]，
+    而 nickname 可能是 $wbEncrypted 信封，历史日志还用过签到快照名称
+    （主号 / fyx / wb-efcb3ecd）。所以这里把池文件和签到快照都纳入映射。
+
+    源文件签名不变直接复用；重建也只在锁内构造局部 dict，最后整 dict 原子替换。
+    """
+    global _account_aliases, _ALIASES_KEY
+    key = _aliases_source_key()
+    with _ALIASES_LOCK:
+        if _ALIASES_KEY == key:
+            return
+        built: dict[str, set[str]] = {}
+        for path in POOL_FILES_DIR.glob("pool-*.info"):
+            try:
+                acct = (json.loads(path.read_text(encoding="utf-8-sig")).get("account") or {})
+            except Exception:
+                continue
+            uid = str(acct.get("uid") or "")
+            if not uid:
+                continue
+            uin = str(acct.get("uin") or "")
+            aliases = [uid, uid[:8], uin, _mask_uin(uin)]
+            nick = acct.get("nickname")
+            if isinstance(nick, str) and nick.strip() and "wbEncrypted" not in nick:
+                aliases.append(nick.strip())
+            for alias in aliases:
+                if alias:
+                    built.setdefault(alias.lower(), set()).add(uid.lower())
+        for uid, name in signin_names().items():
+            built.setdefault(name.lower(), set()).add(uid.lower())
+            built.setdefault(uid.lower(), set()).add(uid.lower())
+            built.setdefault(uid[:8].lower(), set()).add(uid.lower())
+        _account_aliases = built
+        _ALIASES_KEY = key
+
+
+def usage_stats(exclude: set[str] | list[str] | None = None) -> dict:
     """从网关日志统计每日积分消耗，按本地时区 UTC+8 归日。
 
     上游积分包只有「当前周期已用」，没有周期起点/时间序列，无法按 7/30 天窗口对齐；
@@ -237,9 +338,11 @@ def usage_stats() -> dict:
     from decimal import Decimal
 
     local_tz = timezone(timedelta(hours=8))
+    excluded = _excluded_accounts(exclude)
+    # 新日志 ← 行自带 account=；旧日志没有，account 组为 None 时不按账号过滤。
     pattern = re.compile(
         r"^\[(\d{4}-\d{2}-\d{2})T(\d{2}):(\d{2}):(\d{2})\.\d+Z\]"
-        r".*?credit=([0-9.]+)"
+        r".*?(?:account=(\S+)\s+.*?)?credit=([0-9.]+)"
     )
     by_day: dict[str, Decimal] = {}
     for name in ("gateway.log", "gateway.log.1", "gateway.log.2"):
@@ -254,7 +357,9 @@ def usage_stats() -> dict:
             m = pattern.match(line)
             if not m:
                 continue
-            d, hh, mm, ss, credit = m.groups()
+            d, hh, mm, ss, account, credit = m.groups()
+            if _is_excluded(account, excluded):
+                continue
             try:
                 dt = datetime(
                     int(d[:4]), int(d[5:7]), int(d[8:10]),
@@ -290,7 +395,7 @@ def usage_stats() -> dict:
     }
 
 
-def signin_gains() -> dict:
+def signin_gains(exclude: set[str] | list[str] | None = None) -> dict:
     """从签到日志统计积分入账，按本地日期归日（所有账号合计）。
 
     口径（踩过两次坑后的修正版）：
@@ -305,6 +410,7 @@ def signin_gains() -> dict:
     from decimal import Decimal
 
     local_tz = timezone(timedelta(hours=8))
+    excluded = _excluded_accounts(exclude)
     path = SIGNIN_LOG
     # (day, account) -> {"checkin": 当日签到分(取一次), "extra": 礼物+任务(累加)}
     per: dict[tuple[str, str], dict[str, int]] = {}
@@ -343,6 +449,9 @@ def signin_gains() -> dict:
                 # 不用 credits_gained（会把未到账任务奖励算进去，虚高）。
                 name = str(payload.get("uid") or payload.get("uid_hint") or
                            payload.get("account") or "?")
+                keys = (name, str(payload.get("account") or ""), str(payload.get("uid") or ""))
+                if any(_is_excluded(k, excluded) for k in keys):
+                    continue
                 slot = per.setdefault((day, name), {"checkin": 0, "extra": 0})
                 parse_report(str(payload.get("report") or ""), slot)
                 continue
@@ -351,6 +460,9 @@ def signin_gains() -> dict:
                     continue
                 # 用 uid 做 key：名字可变（备注/重绑），uid 才是账号唯一标识
                 name = str(account.get("uid") or account.get("account") or "?")
+                keys = (name, str(account.get("account") or ""), str(account.get("uid") or ""))
+                if any(_is_excluded(k, excluded) for k in keys):
+                    continue
                 slot = per.setdefault((day, name), {"checkin": 0, "extra": 0})
                 parse_report(str(account.get("report") or ""), slot)
 

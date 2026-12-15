@@ -382,5 +382,72 @@ class PerAccountTodayTests(unittest.TestCase):
         self.assertEqual(got["B"]["spent"], 2.0, "B 的消耗应来自自己的 ← 行，不是最近的 →")
 
 
+class PausedExclusionTests(unittest.TestCase):
+    """汇总统计剔除暂停账号：日志 account= 用昵称/快照名，暂停名单存 uid 前缀。"""
+
+    def test_usage_and_signin_exclude_by_alias(self):
+        from datetime import datetime as _dt, timezone
+        stamp = _dt.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+        local_stamp = _dt.now(timezone(timedelta(hours=8))).strftime("%Y-%m-%d %H:%M:%S")
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "pool").mkdir()
+            (root / "gateway.log").write_text("\n".join([
+                f"[{stamp}] ← m account=PBnick in=1 out=1 credit=5.00 100ms",
+                f"[{stamp}] ← m account=live in=1 out=1 credit=2.00 100ms",
+            ]), encoding="utf-8")
+            (root / "signin.log").write_text("\n".join([
+                f"[{local_stamp}] " + json.dumps({"accounts": [
+                    {"uid": "paused-full-uid", "account": "PBnick",
+                     "report": "成功领取 100 积分"}]}),
+                f"[{local_stamp}] " + json.dumps({"accounts": [
+                    {"uid": "live-full-uid", "account": "live",
+                     "report": "成功领取 100 积分"}]}),
+            ]), encoding="utf-8")
+            (root / "pool" / "pool-paused.info").write_text(json.dumps({
+                "account": {"uid": "paused-full-uid", "nickname": "PBnick", "uin": ""},
+                "auth": {"accessToken": "t"},
+            }), encoding="utf-8")
+            (root / "signin-accounts.json").write_text(json.dumps({"accounts": [
+                {"uid": "paused-full-uid", "name": "PBnick"},
+                {"uid": "live-full-uid", "name": "live"},
+            ]}), encoding="utf-8")
+            with patch.object(wd, "POOL_DIR", root), \
+                 patch.object(wd, "POOL_FILES_DIR", root / "pool"), \
+                 patch.object(wd, "ACCOUNTS_FILE", root / "signin-accounts.json"), \
+                 patch.object(wd, "SIGNIN_LOG", root / "signin.log"):
+                usage = wd.usage_stats(exclude=["paused-f"])
+                gains = wd.signin_gains(exclude=["paused-f"])
+        self.assertEqual(usage["today"], 2.0)
+        self.assertEqual(gains["today"], 100.0)
+
+    def test_service_jsonl_excludes_paused_by_nickname_label(self):
+        """service 合并的 data/signin.jsonl：暂停名单是 uid，日志 label 是昵称也要剔除。"""
+        from core import service as svcmod
+        svc = svcmod.HubService({})
+        today = datetime.now(timezone(timedelta(hours=8))).strftime("%Y-%m-%d")
+        lines = [
+            {"at": f"{today}T10:00:00+08:00", "status": "CLAIMED", "gained": 100,
+             "uid": "paused-full-uid", "label": "PBnick"},
+            {"at": f"{today}T10:01:00+08:00", "status": "CLAIMED", "gained": 100,
+             "uid": "live-full-uid", "label": "live"},
+        ]
+        saved_aliases, saved_key = wd._account_aliases, wd._ALIASES_KEY
+        try:
+            with patch.object(svcmod, "paused_accounts", return_value=["paused-f"]), \
+                 patch.object(wd, "signin_names", return_value={
+                     "paused-full-uid": "PBnick", "live-full-uid": "live"}), \
+                 patch.object(wd, "ACCOUNTS_FILE", Path("nonexistent-accounts.json")), \
+                 patch.object(wd, "SIGNIN_LOG", Path("nonexistent-signin.log")), \
+                 patch.object(svc, "_read_signin_log", return_value=lines):
+                # 强制重建映射；_excluded_accounts 内部也会按需重建（签名缓存保证一致）
+                wd._ALIASES_KEY = None
+                wd._load_account_aliases()
+                got = svc.today_gains()
+        finally:
+            wd._account_aliases, wd._ALIASES_KEY = saved_aliases, saved_key
+        self.assertEqual(got["today"], 100.0)
+
+
 if __name__ == "__main__":
     unittest.main()
