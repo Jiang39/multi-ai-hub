@@ -68,13 +68,17 @@ def load_accounts() -> list[dict]:
             continue
         if uid in seen:
             continue
+        # 池文件也可能来自国际版签到绑定（domain=www.workbuddy.ai）；必须按 domain
+        # 判定 realm，否则会被国内接口查出 401，进而误标 auth_rejected 判成掉线。
+        domain = str(auth.get("domain") or "")
+        realm = "intl" if "workbuddy.ai" in domain else "cn"
         seen[uid] = {
             "uid": str(uid),
             "uin": _plain(account.get("uin")),
             "nickname": _plain(account.get("nickname")),
             "token": token,
             "source": path.name,
-            "realm": "cn",
+            "realm": realm,
         }
     # 国际版客户端登录态不在 pool-*.info，单独纳入面板展示。
     # 令牌是 $wbEncrypted 信封，借 workbuddy_native 的解密函数读取（仅内存，不落盘）。

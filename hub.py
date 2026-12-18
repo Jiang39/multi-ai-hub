@@ -618,7 +618,7 @@ PAGE = r"""<!DOCTYPE html>
   .acct { background:var(--card-solid,#fff); border:1px solid var(--border); border-radius:11px;
           padding:10px 12px; min-width:0; }
   .acct.paused-row { opacity:.6; }
-  .acct-head { display:flex; align-items:center; gap:6px; }
+  .acct-head { display:flex; align-items:center; gap:6px; flex-wrap:nowrap; }
   .acct-name { font-size:12px; font-weight:700; color:var(--heading,#1f2937);
                overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
   .acct-uin { font-size:10px; color:var(--subtle); font-variant-numeric:tabular-nums;
@@ -626,11 +626,13 @@ PAGE = r"""<!DOCTYPE html>
   .edit { cursor:pointer; color:var(--subtle); font-size:12px; line-height:1; padding:2px 4px; border-radius:5px; margin-left:auto; }
   .edit:hover { color:var(--brand); background:rgba(79,70,229,.10); }
   .pause-btn { cursor:pointer; font-size:10px; line-height:1; padding:3px 6px;
-               border:1px solid var(--border-strong); border-radius:6px; background:rgba(148,163,184,.08); color:var(--muted); }
+               border:1px solid var(--border-strong); border-radius:6px; background:rgba(148,163,184,.08); color:var(--muted);
+               white-space:nowrap; flex-shrink:0; }
   .pause-btn:hover { color:var(--hot); border-color:var(--hot); }
   .priority-btn.on { color:var(--brand); border-color:var(--brand); background:rgba(79,70,229,.08); }
   .acct-refresh { cursor:pointer; font-size:12px; line-height:1; padding:3px 6px;
-                  border:1px solid var(--border-strong); border-radius:6px; background:rgba(79,70,229,.06); color:var(--brand); }
+                  border:1px solid var(--border-strong); border-radius:6px; background:rgba(79,70,229,.06); color:var(--brand);
+                  white-space:nowrap; flex-shrink:0; }
   .acct-refresh:hover { background:var(--brand); color:#fff; }
   .acct-refresh:disabled { opacity:.5; cursor:default; }
   .acct-mid { display:flex; align-items:baseline; justify-content:space-between; gap:6px; margin-top:7px; }
@@ -803,9 +805,10 @@ async function refreshAccount(uid, btn) {
 }
 let CACHE = {};
 function sortAccounts(rows) {
-  // 暂停反代的账号排到最后；其余按余额从高到低排序
+  // 顺序：未暂停优先 → 优先号排最前 → 余额从高到低
   return [...(rows || [])].sort((a,b) => {
     if (!!a.paused !== !!b.paused) return a.paused ? 1 : -1;
+    if (!!a.priority !== !!b.priority) return a.priority ? -1 : 1;
     const ar = typeof a.remain === 'number' ? a.remain : -1;
     const br = typeof b.remain === 'number' ? b.remain : -1;
     return br - ar;
