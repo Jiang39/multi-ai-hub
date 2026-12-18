@@ -1249,6 +1249,25 @@ class AnthropicTranslator:
         self.stop_reason: str | None = None
         self.output_tokens = 0
         self.reported_input: int | None = None
+        # 缓存命中/写入：标准 Anthropic usage 字段，透传给客户端统计工具（ccswitch 等）。
+        self.cache_read_tokens = 0
+        self.cache_creation_tokens = 0
+
+    def set_cache_usage(self, read: int = 0, creation: int = 0) -> None:
+        """收到上游 usage 后更新缓存计数（message_start 先发 0 占位，delta 带真实值）。"""
+        if isinstance(read, (int, float)):
+            self.cache_read_tokens = int(read)
+        if isinstance(creation, (int, float)):
+            self.cache_creation_tokens = int(creation)
+
+    def _usage(self, *, output: int) -> dict[str, Any]:
+        """构造带缓存字段的标准 Anthropic usage。"""
+        return {
+            "input_tokens": self.reported_input or self.input_tokens,
+            "output_tokens": output,
+            "cache_read_input_tokens": self.cache_read_tokens,
+            "cache_creation_input_tokens": self.cache_creation_tokens,
+        }
 
     def _started(self, out: list[dict[str, Any]]) -> None:
         if self.started:
@@ -1257,7 +1276,7 @@ class AnthropicTranslator:
         out.append(("message_start", {"type": "message_start", "message": {
             "id": self.message_id, "type": "message", "role": "assistant", "model": self.model,
             "content": [], "stop_reason": None, "stop_sequence": None,
-            "usage": {"input_tokens": self.input_tokens, "output_tokens": 0}}}))
+            "usage": self._usage(output=0)}}))
 
     def _close(self, out: list) -> None:
         if self.open_index is not None:
@@ -1358,8 +1377,7 @@ class AnthropicTranslator:
         self._close(out)
         out.append(("message_delta", {"type": "message_delta",
                                       "delta": {"stop_reason": map_stop(self.stop_reason), "stop_sequence": None},
-                                      "usage": {"output_tokens": self.output_tokens,
-                                                "input_tokens": self.reported_input or self.input_tokens}}))
+                                      "usage": self._usage(output=self.output_tokens)}))
         out.append(("message_stop", {"type": "message_stop"}))
         return out
 
@@ -1684,7 +1702,9 @@ def chat_sync(model: str, payload: dict[str, Any],
                 u = chunk["usage"]
                 _quota_capture(u, real, POOL.label(cred), endpoint="openai", stream=True, cfg=cfg)
                 for src, dst in (("prompt_tokens", "prompt"), ("completion_tokens", "completion"),
-                                 ("prompt_cache_hit_tokens", "cached"), ("credit", "credit")):
+                                 ("prompt_cache_hit_tokens", "cached"), ("credit", "credit"),
+                                 ("prompt_cache_creation_tokens", "cache_creation"),
+                                 ("cache_creation_input_tokens", "cache_creation")):
                     if isinstance(u.get(src), (int, float)):
                         upstream_usage[dst] = u[src]
             events.extend(translator.push(chunk))
@@ -1717,7 +1737,12 @@ def chat_sync(model: str, payload: dict[str, Any],
         "choices": [{"index": 0, "message": message,
                      "finish_reason": "tool_calls" if tool_calls else (
                          "length" if amsg.get("stop_reason") == "max_tokens" else "stop")}],
-        "usage": {"prompt_tokens": inp, "completion_tokens": out, "total_tokens": inp + out},
+        "usage": {
+            "prompt_tokens": inp, "completion_tokens": out, "total_tokens": inp + out,
+            # 标准 OpenAI 缓存字段：ccswitch 等工具据此统计命中率。
+            "prompt_tokens_details": {"cached_tokens": int(upstream_usage.get("cached", 0))},
+            "cache_creation_input_tokens": int(upstream_usage.get("cache_creation", 0)),
+        },
     }
 
 
@@ -2026,6 +2051,9 @@ def _serve_success(upstream: Any, model: str, req: dict[str, Any], wants_stream:
                                      ("prompt_cache_hit_tokens", "cached"), ("credit", "credit")):
                         if isinstance(u.get(src), (int, float)):
                             usage[dst] = u[src]
+                    # 透传缓存计数给客户端（ccswitch 等统计缓存命中率）
+                    creation = u.get("prompt_cache_creation_tokens") or u.get("cache_creation_input_tokens") or 0
+                    translator.set_cache_usage(read=usage.get("cached", 0), creation=creation)
                 for ev, d in translator.push(data):
                     yield ev, d
             for ev, d in translator.finish():
