@@ -24,6 +24,7 @@ __pycache__/
 *.py[cod]
 *.log
 *.stdout.log
+unused
 
 # ===== 本地环境 =====
 .env
