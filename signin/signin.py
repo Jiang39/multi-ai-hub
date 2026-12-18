@@ -69,6 +69,7 @@ from contextlib import closing, contextmanager
 from datetime import date, datetime
 
 DEFAULT_ENDPOINT = "https://copilot.tencent.com"
+INTL_ENDPOINT = "https://www.workbuddy.ai"
 NIGHT_RETRY_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "night-retry.json")
 AUTH_BASENAME = os.path.join("CodeBuddyExtension", "Data", "Public", "auth", "workbuddy-desktop.info")
 # Linux 没有桌面端，入口是 CodeBuddy CLI；它写出的凭据文件名不同、放在 XDG 数据目录
@@ -1072,6 +1073,22 @@ def _session_expired(session):
     return None
 
 
+def endpoint_for_session(session: dict) -> str:
+    """签到端点：凭据自带 endpoint 优先；否则按 domain 推导国际版域名。
+
+    国际版桌面凭据只有 domain=www.workbuddy.ai、没有 endpoint，历史 bind 会记成国内
+    DEFAULT_ENDPOINT，导致带 X-Domain=www.workbuddy.ai 打错域。国内号仍走默认端点。
+    """
+    auth = session.get("auth") or {}
+    endpoint = str(auth.get("endpoint") or "").strip()
+    if endpoint:
+        return endpoint.rstrip("/")
+    domain = str(auth.get("domain") or "").strip().lower()
+    if "workbuddy.ai" in domain:
+        return INTL_ENDPOINT
+    return DEFAULT_ENDPOINT
+
+
 def bind_account(name, source=None, force=False):
     """把一份登录凭据绑定为账号快照；返回可汇报的摘要（绝不含令牌）。"""
     if not _valid_account_name(name):
@@ -1103,7 +1120,7 @@ def bind_account(name, source=None, force=False):
         raise AccountsError("ERROR", "凭据文件不是合法 JSON：%s" % path) from None
 
     uid = session["account"]["uid"]
-    endpoint = ((session.get("auth") or {}).get("endpoint") or DEFAULT_ENDPOINT).rstrip("/")
+    endpoint = endpoint_for_session(session)
     credential = _credential_filename(name)
     target = os.path.join(accounts_dir(), credential)
     target_key = os.path.normcase(os.path.abspath(target))
@@ -2709,6 +2726,16 @@ def run_daily(headers, endpoint):
         out["growth"] = "认证或权限检查未通过，成长中心跳过"
         out["growth_result"] = out["result"]
         return code, out, False
+    # 国际版没有同一套成长活动（旅行/Buddy/任务），且上报域不同；只签到、跳过成长。
+    # 判据与 ensure_first_buddy 一致，避免每日定时任务被"旅行状态未知"反复标红。
+    if "workbuddy.ai" in (endpoint + " " + str(headers.get("X-Domain") or "")):
+        out["growth"] = "国际版无成长中心，跳过"
+        out["growth_result"] = "SKIPPED"
+        out["growth_credits"] = 0
+        out["credits_gained"] = as_int(out.get("credit"), 0) if out.get("result") == "CLAIMED" else 0
+        out["needs_attention"] = code != 0
+        return code, out, out.get("result") in ("ALREADY", "INACTIVE")
+
     # 签到后顺带跑成长中心；它出任何问题都不能吞掉签到已成功的事实
     try:
         gcode, gout = run_growth(headers, endpoint)
@@ -2983,7 +3010,7 @@ def _run_one_account(action, auth_file, label=None, entry=None):
     except AuthError as e:
         return 1, e.output(), False, []
 
-    endpoint = ((session.get("auth") or {}).get("endpoint") or DEFAULT_ENDPOINT).rstrip("/")
+    endpoint = endpoint_for_session(session)
     # 只有具名账号（绑定过的）才带 uid 提示：没绑账号时输出与原来保持一致。
     out_entry = {"uid_hint": _uid_hint(session["account"].get("uid"))} if label else {}
     code, out, quiet, steps = _dispatch(action, headers, endpoint)

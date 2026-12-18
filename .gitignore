@@ -13,6 +13,7 @@ setup-tasks-admin.ps1
 
 # 真实配置（含账号池文件路径/uid），只提交 *.example.json
 config/workbuddy-gateway.json
+config/workbuddy-gateway.json.bak
 !config/workbuddy-gateway.example.json
 config/auto-route.json
 !config/auto-route.example.json
