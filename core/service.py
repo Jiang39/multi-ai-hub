@@ -63,10 +63,11 @@ class HubService:
                 ))
         return out
 
-    def snapshot_credits(self, force: bool = False) -> dict[str, Any]:
+    def snapshot_credits(self, force: bool = False, on_row=None) -> dict[str, Any]:
         """聚合额度 + 签到今日入账 + 写每日快照。面板 /api/overview 用。
 
         force=True（面板手动刷新）清掉余额短缓存，确保拿到最新数据。
+        on_row(row, done, total) 可选：每查完一个账号即回调，供面板渐进刷新。
         """
         if force:
             try:
@@ -84,11 +85,18 @@ class HubService:
         except Exception:
             per_acct = {}
         rows: list[dict[str, Any]] = []
-        for acct in self.accounts():
+        _accts = self.accounts()
+        for _idx, acct in enumerate(_accts):
             adapter = self.adapters.get(acct.platform)
             if acct.uid == "__error__":
-                rows.append({**account_to_dict(acct), "ok": False,
-                             "error": acct.raw.get("error", "unknown")})
+                _erow = {**account_to_dict(acct), "ok": False,
+                         "error": acct.raw.get("error", "unknown")}
+                rows.append(_erow)
+                if on_row is not None:
+                    try:
+                        on_row(dict(_erow), _idx + 1, len(_accts))
+                    except Exception:
+                        pass
                 continue
             try:
                 c: Credits = adapter.fetch_credits(acct) if adapter else Credits(ok=False, error="无适配器")
@@ -108,10 +116,26 @@ class HubService:
                                    domain=None, enterprise_id=None), _cfg))
             except Exception:
                 row["paused"] = False
+            # 优先使用标记：必须与网关 pick() 的全串匹配口径一致
+            # （uid/uin/nickname 精确相等），否则面板显示★但网关不优先。
+            try:
+                _uid = str(acct.uid).lower()
+                _uin = str(getattr(acct, "uin", "") or "").lower()
+                _label = str(acct.label or "").lower()
+                row["priority"] = any(
+                    _uid == str(x).lower() or (_uin and _uin == str(x).lower())
+                    or _label == str(x).lower() for x in priority_accounts())
+            except Exception:
+                row["priority"] = False
             flow = per_acct.get(acct.label) or {}
             row["gained_today"] = flow.get("gained", 0.0)
             row["spent_today"] = flow.get("spent", 0.0)
             rows.append(row)
+            if on_row is not None:
+                try:
+                    on_row(dict(row), _idx + 1, len(_accts))
+                except Exception:
+                    pass
 
         # 每日快照：key 用 platform:uid，不依赖展示名
         day = datetime.now(TZ_CN).strftime("%Y-%m-%d")
@@ -173,6 +197,76 @@ class HubService:
             "gains": gains,
             "usage": self.usage(gains=gains),
         }
+
+    def refresh_account(self, uid: str) -> dict[str, Any]:
+        """只刷新单个账号的余额：直接查该账号，不触发全量 collect（降低风控面）。
+
+        返回与 overview 行同构的 row，供面板替换对应卡片；失败返回 ok=False。
+        """
+        ident = str(uid or "").strip()
+        if not ident:
+            return {"ok": False, "error": "缺少 uid"}
+        acct = next((a for a in self.accounts()
+                     if str(a.uid) == ident or str(a.key).endswith(":" + ident)), None)
+        if acct is None:
+            return {"ok": False, "error": "账号不在池中"}
+        adapter = self.adapters.get(acct.platform)
+        if adapter is None:
+            return {"ok": False, "error": "无适配器"}
+        # WorkBuddy 适配器：绕过 collect 缓存，只查这一个账号。
+        if acct.platform == "workbuddy":
+            try:
+                from . import workbuddy_data as _wd
+                raw = next((a for a in _wd.load_accounts()
+                            if str(a.get("uid")) == acct.uid), None)
+                if raw is None:
+                    return {"ok": False, "error": "账号不在 WorkBuddy 池"}
+                info = _wd.fetch_credits(raw)
+                c = Credits(
+                    ok=bool(info.get("ok")),
+                    remain=float(info["remain"]) if info.get("state") in (None, "ok") and info.get("remain") is not None else None,
+                    total=float(info["total"]) if info.get("state") in (None, "ok") and info.get("total") is not None else None,
+                    used=float(info["used"]) if info.get("state") in (None, "ok") and info.get("used") is not None else None,
+                    detail=str(info.get("detail") or ""),
+                    error=str(info.get("error") or ""),
+                    state=str(info.get("state") or ("ok" if info.get("ok") else "error")),
+                )
+            except Exception as exc:
+                return {"ok": False, "error": safe_error(exc)}
+        else:
+            try:
+                c = adapter.fetch_credits(acct)
+            except Exception as exc:
+                return {"ok": False, "error": safe_error(exc)}
+        row = {**account_to_dict(acct), **credits_to_dict(c)}
+        try:
+            from . import workbuddy_native as _wn
+            from .adapter import read_json as _read_json
+            _cfg = _read_json(_wn.GW_CONFIG, {})
+            row["paused"] = bool(_wn.is_account_paused(
+                _wn.Credential(uid=acct.uid, uin=getattr(acct, "uin", ""),
+                               nickname=acct.label, access_token="", refresh_token=None,
+                               expires_at=None, refresh_expires_at=None,
+                               domain=None, enterprise_id=None), _cfg))
+        except Exception:
+            row["paused"] = False
+        try:
+            _uid = str(acct.uid).lower()
+            _uin = str(getattr(acct, "uin", "") or "").lower()
+            _label = str(acct.label or "").lower()
+            row["priority"] = any(
+                _uid == str(x).lower() or (_uin and _uin == str(x).lower())
+                or _label == str(x).lower() for x in priority_accounts())
+        except Exception:
+            row["priority"] = False
+        try:
+            flow = wb_module().per_account_today().get(acct.label) or {}
+            row["gained_today"] = flow.get("gained", 0.0)
+            row["spent_today"] = flow.get("spent", 0.0)
+        except Exception:
+            pass
+        row["refreshedAt"] = datetime.now(TZ_CN).strftime("%H:%M:%S")
+        return row
 
     @staticmethod
     def _paused_identifiers() -> set[str]:
@@ -456,6 +550,39 @@ def paused_accounts() -> list[str]:
     from . import workbuddy_native as _wn
     cfg = read_json(_wn.GW_CONFIG, {})
     return [str(x) for x in (cfg.get("pausedAccounts") or []) if isinstance(x, str) and x.strip()]
+
+
+def priority_accounts() -> list[str]:
+    from . import workbuddy_native as _wn
+    cfg = read_json(_wn.GW_CONFIG, {})
+    return [str(x) for x in (cfg.get("priorityAccounts") or []) if isinstance(x, str) and x.strip()]
+
+
+def set_account_priority(identifier: str, priority: bool) -> dict[str, Any]:
+    """把账号加入/移出优先名单。网关 pick() 优先选该账号，余额低于阈值时自动降级。
+
+    identifier 用面板行里的完整 uid；移除时用与 pick() 一致的前缀口径，避免关不掉。
+    """
+    from . import workbuddy_native as _wn
+    ident = str(identifier or "").strip()
+    if not ident:
+        return {"ok": False, "error": "缺少账号标识"}
+    cfg = read_json(_wn.GW_CONFIG, {})
+    cur = [str(x) for x in (cfg.get("priorityAccounts") or []) if isinstance(x, str) and x.strip()]
+    key = ident.lower()
+
+    def matches(entry: str) -> bool:
+        # 与网关 pick() / 面板标记口径一致：uid/uin/nickname 全串精确匹配，
+        # 不用前缀模糊（前缀相同会误删其他账号的优先配置）。
+        return entry.lower() == key
+
+    cur = [x for x in cur if not matches(x)]
+    if priority:
+        cur.append(ident)
+    cfg["priorityAccounts"] = cur
+    write_json(_wn.GW_CONFIG, cfg, backup=True)
+    return {"ok": True, "priorityAccounts": cur,
+            "priority": priority, "identifier": ident}
 
 
 def set_account_paused(identifier: str, paused: bool) -> dict[str, Any]:

@@ -30,6 +30,13 @@ GW_CONFIG = ROOT / "config" / "workbuddy-gateway.json"
 RL_FILE = POOL_DIR / "ratelimit.json"
 RESCAN_TTL_MS = 60_000
 
+# --- 国际版（www.workbuddy.ai）域 ------------------------------------------
+# 国际版的 deepseek-v4.1-flash 是限时 x0.00（V4.1-Flash-1214），走独立站点，
+# 与国内号不能混选：国内号 token 打国际站会 401，国际号 token 打国内站也会 401。
+INTL_DOMAIN = "www.workbuddy.ai"
+# 国际版对外别名：客户端填这个模型名 → 只走国际号 + 真实 deepseek-v4.1-flash。
+INTL_MODEL_ALIAS = "deepseek-intl"
+
 # 会话亲和加成倍数：只在同一会话「已达标的候选」里轻微偏好原账号，
 # 不能大到压过余额权重（否则又变成 hash 到哪就用哪、富号饿死）。
 AFFINITY_BOOST = 2
@@ -239,6 +246,11 @@ class Credential:
     # 下次进程重启或保活脚本读到旧 RT 重放导致整条令牌链被吊销。
     source_path: str | None = None
 
+    @property
+    def realm(self) -> str:
+        """账号所属域。国际号由登录态 auth.domain 判定，其余一律国内。"""
+        return "intl" if str(self.domain or "").lower() == INTL_DOMAIN else "cn"
+
 
 class AccountPool:
     def __init__(self) -> None:
@@ -423,7 +435,7 @@ class AccountPool:
         return self.refreshed.get(c.uid, c.access_token)
 
     def pick(self, preferred: str | None = None, session_key: str | None = None,
-             model: str | None = None) -> Credential | None:
+             model: str | None = None, *, realm: str | None = None) -> Credential | None:
         """选号。model 非空时同时避开该账号在这个模型上的冷却。
 
         429 只记模型级冷却，账号级 is_cooling 看不到它；不传 model 的话，
@@ -448,6 +460,12 @@ class AccountPool:
             threshold = 200.0 if _raw_threshold is None else float(_raw_threshold)
         except (TypeError, ValueError):
             threshold = 200.0
+        # 优先账号余额下限：非法/空值回落默认 100，绝不因配置问题让 pick 抛异常。
+        try:
+            _raw_floor = cfg.get("priorityBalanceFloor")
+            priority_floor = 100.0 if _raw_floor is None else float(_raw_floor)
+        except (TypeError, ValueError):
+            priority_floor = 100.0
 
         def blocked(c: Credential) -> bool:
             if self.is_cooling(c.uid):
@@ -504,8 +522,21 @@ class AccountPool:
             rejected = getattr(self, "auth_rejected", None) or set()
             # 反代暂停名单：只影响选号，不影响签到/续期/余额展示。
             # 配置里写 uid 前缀、完整 uid、uin 或昵称均可；用于临时停用被风控的号。
-            lst = [c for c in self.credentials
-                   if c.uid not in rejected and not is_account_paused(c, cfg)]
+            all_ok = [c for c in self.credentials
+                      if c.uid not in rejected and not is_account_paused(c, cfg)]
+            # 域隔离：realm='intl' 只选国际号，realm='cn' 只选国内号。
+            if realm is not None:
+                lst = [c for c in all_ok if c.realm == realm]
+            elif model and model in (cfg.get("intlPreferredModels") or []):
+                # 国际号优先：仅 intlPreferredModels 里列的模型（deepseek / hy4）
+                # 先尝试国际免费号，国际号冷却/限流/被拒时回落到国内号。
+                intl_ok = [c for c in all_ok if c.realm == "intl" and not blocked(c)]
+                cn_ok = [c for c in all_ok if c.realm == "cn"]
+                lst = intl_ok or cn_ok
+            else:
+                # 其余模型（glm/kimi 等）默认只走国内号，绝不用国际号，
+                # 避免国际号被非目标模型消耗或误打不存在的模型。
+                lst = [c for c in all_ok if c.realm == "cn"]
             if not lst:
                 return None
             if preferred:
@@ -513,6 +544,28 @@ class AccountPool:
                 for c in lst:
                     if c.uid.lower() == needle or c.uin.lower() == needle or c.nickname.lower() == needle:
                         return c
+            # 账号优先：在显式 pin 之后、sticky 之前。只作用于当前 lst（已含 realm
+            # 隔离与暂停过滤），按配置顺序取第一个可用且余额达标的优先号。
+            # 匹配口径与 preferred 一致（uid/uin/nickname 大小写不敏感），uid 全串优先。
+            priority_accounts = cfg.get("priorityAccounts") or []
+            if priority_accounts:
+                priority_needles = [str(x).strip().lower() for x in priority_accounts
+                                    if isinstance(x, str) and str(x).strip()]
+                for needle in priority_needles:
+                    c = next((x for x in lst
+                              if x.uid.lower() == needle or x.uin.lower() == needle
+                              or x.nickname.lower() == needle), None)
+                    if c is None or blocked(c):
+                        continue
+                    # 余额来自 120s 缓存；pick 不直接查网络，取已算好的 bal 快照。
+                    value = bal.get(c.uid) if bal is not None else None
+                    if value is None:
+                        # 未知（查询失败/no_packages/error）：fail-open，尊重用户意图，
+                        # 不把「查不到」误判成 0 而跳过优先号。
+                        return c
+                    if isinstance(value, (int, float)) and value >= priority_floor:
+                        return c
+                    # 数字且低于阈值：不返回，落到 sticky/加权逻辑自然降级。
             if cfg.get("stickyRouting") and session_key:
                 want = lst[int.from_bytes(hashlib.sha256(session_key.encode()).digest()[:8], "big") % len(lst)]
                 # 达标候选（未冷却且余额 >= 阈值）：余额加权从这里选，让富号真正多消耗。
@@ -698,13 +751,19 @@ class AccountPool:
     def _refresh_once(self, c: Credential) -> Credential | None:
         cfg = _load_cfg()
         up = cfg.get("upstream") or {}
-        url = str(up.get("baseUrl", "")).rstrip("/") + str(up.get("refreshPath", ""))
+        # 国际号 RT 必须打国际站：打到国内站会因不匹配的令牌链返回错误甚至吊销。
+        base = _upstream_base(cfg, c, "chat")
+        url = base + str(up.get("refreshPath", ""))
+        refresh_headers = {
+            "content-type": "application/json",
+            "x-refresh-token": c.refresh_token,
+            "x-auth-refresh-source": "plugin",
+        }
+        if c.realm == "intl":
+            refresh_headers["x-domain"] = INTL_DOMAIN
+            refresh_headers["user-agent"] = INTL_UA
         try:
-            req = Request(url, data=b"", method="POST", headers={
-                "content-type": "application/json",
-                "x-refresh-token": c.refresh_token,
-                "x-auth-refresh-source": "plugin",
-            })
+            req = Request(url, data=b"", method="POST", headers=refresh_headers)
             # 发包后（超时/5xx/12153）一律不再重放旧 RT：urllib 自身不做重试。
             with urlopen(req, timeout=30) as res:
                 d = json.loads(res.read().decode("utf-8", "replace"))
@@ -875,7 +934,16 @@ def sanitize_system_identity(text: str, real_model: str = "") -> str:
     return out
 
 
+def is_intl_request(requested: str) -> bool:
+    """调用方是否点名国际版别名。只有别名触发国际号，普通模型绝不混用。"""
+    return str(requested or "").strip().lower() == INTL_MODEL_ALIAS
+
+
 def resolve_model(requested: str, cfg: dict[str, Any]) -> str:
+    # 国际版别名 → 真实模型名不变（上游只认 deepseek-v4.1-flash），
+    # 但选号时由 is_intl_request() 强制 realm='intl'。
+    if is_intl_request(requested):
+        return "deepseek-v4.1-flash"
     mp = (cfg.get("models") or {}).get("map") or {}
     if requested in mp:
         return str(mp[requested])
@@ -991,8 +1059,13 @@ def _assistant_message(content: Any) -> dict[str, Any]:
     return msg
 
 
-def build_upstream_body(req: dict[str, Any], cfg: dict[str, Any], model: str) -> dict[str, Any]:
+def build_upstream_body(req: dict[str, Any], cfg: dict[str, Any], model: str,
+                        require_system: bool = False) -> dict[str, Any]:
     messages = _system_messages(req.get("system"), model)
+    if require_system and not messages:
+        # 国际站要求 messages[0] 必须是 system，否则 400 11128
+        # 「first message is not system prompt」。Claude Code 常不带 system。
+        messages = [{"role": "system", "content": "You are a helpful AI assistant."}]
     for m in req.get("messages") or []:
         if not isinstance(m, dict):
             continue
@@ -1059,7 +1132,41 @@ def session_key(req: dict[str, Any]) -> str | None:
 
 
 # ---------------------------------------------------------------- 上游调用
+# 国际版 chat 必须带官方客户端指纹头，否则 400 11128「非官方客户端」。
+# 头集来自 Zhengyuuuui/workbuddy2api 真机抓包（server/codebuddy_proxy.py）。
+# 关键：不能带 x-model-id / accept-language / sec-fetch-mode 等国内头；
+# 且国际版要求 body.messages[0] 是 system（空 system 会 11128）。
+INTL_UA = "workbuddy-ai/5.7.6 workbuddy-ai/5.7.6 CLI/2.156.0"
+
+
+def _intl_chat_headers(cred: Credential, token: str) -> dict[str, str]:
+    def hx(n: int) -> str:
+        return uuid.uuid4().hex[:n]
+    conv, msg, req_id, trace, span = hx(32), hx(32), hx(32), hx(32), hx(16)
+    h = {
+        "authorization": f"Bearer {token}", "x-user-id": cred.uid,
+        "x-domain": INTL_DOMAIN, "content-type": "application/json",
+        "accept": "application/json", "x-requested-with": "XMLHttpRequest",
+        "user-agent": INTL_UA,
+        "x-ide-name": "WorkBuddy", "x-ide-type": "WorkBuddy", "x-ide-version": "5.7.6",
+        "x-agent-intent": "craft", "x-agent-purpose": "conversation",
+        "x-agent-type": "main", "x-private-data": "true",
+        "x-codebuddy-request": "1", "x-product": "SaaS", "x-conversation-id": conv,
+        "x-stainless-arch": "arm64", "x-stainless-lang": "js", "x-stainless-os": "MacOS",
+        "x-stainless-package-version": "6.25.0", "x-stainless-retry-count": "0",
+        "x-stainless-runtime": "node", "x-stainless-runtime-version": "v22.21.1",
+        "x-conversation-message-id": msg, "x-conversation-request-id": req_id,
+        "x-request-id": msg,  # 国际版：X-Request-ID 与 X-Conversation-Message-ID 同值
+        "x-b3-traceid": trace, "x-b3-spanid": span, "x-b3-parentspanid": hx(16),
+        "x-b3-sampled": "1", "b3": f"{trace}-{span}-1", "x-trace-id": trace,
+        "traceparent": f"00-{trace}-{span}-01", "x-root-request-id": req_id,
+    }
+    return h
+
+
 def _upstream_headers(cred: Credential, token: str) -> dict[str, str]:
+    if cred.realm == "intl":
+        return _intl_chat_headers(cred, token)
     h = {"authorization": f"Bearer {token}", "content-type": "application/json",
          "accept": "text/event-stream", "user-agent": "WorkBuddy", "x-user-id": cred.uid}
     if cred.enterprise_id:
@@ -1070,9 +1177,18 @@ def _upstream_headers(cred: Credential, token: str) -> dict[str, str]:
     return h
 
 
+def _upstream_base(cfg: dict[str, Any], cred: Credential, kind: str = "chat") -> str:
+    """按账号域选上游 base。国际号必须打 workbuddy.ai，国内号维持原配置。"""
+    up = cfg.get("upstream") or {}
+    if cred.realm == "intl":
+        return str(up.get("intlBaseUrl") or "https://www.workbuddy.ai").rstrip("/")
+    key = "baseUrl" if kind == "chat" else "baseUrl"
+    return str(up.get(key, "")).rstrip("/")
+
+
 def forward_chat(cfg: dict[str, Any], cred: Credential, token: str, body: dict[str, Any]) -> tuple[int, Any]:
     up = cfg.get("upstream") or {}
-    url = str(up.get("baseUrl", "")).rstrip("/") + str(up.get("chatPath", ""))
+    url = _upstream_base(cfg, cred, "chat") + str(up.get("chatPath", ""))
     req = Request(url, data=json.dumps(body, ensure_ascii=False).encode(),
                   headers=_upstream_headers(cred, token), method="POST")
     try:
@@ -1205,8 +1321,9 @@ class AnthropicTranslator:
         out: list[tuple[str, dict[str, Any]]] = []
         if not isinstance(chunk, dict):
             return out
-        if isinstance(chunk.get("model"), str) and chunk["model"]:
-            self.model = chunk["model"]
+        # 响应里的 model 必须保持网关侧模型名（客户端请求名），不能被上游 chunk
+        # 覆盖：国际站 hy4 上游回 hy4-flash-free，会让客户端看到和请求不一致的名字。
+        # 国内 deepseek 本来就一致，这里统一固定，避免同一别名跨渠道显示不同名。
         u = chunk.get("usage")
         if isinstance(u, dict):
             if isinstance(u.get("prompt_tokens"), int):
@@ -1400,9 +1517,56 @@ _RESTRICTED_HINTS = ("11140", "unusual activity", "account has been restricted",
                      "账号受限", "账号异常")
 
 
+def _failover_limit(cfg: dict, pool: "AccountPool") -> int:
+    """换号重试上限：默认最多 3 个号，避免一个请求横扫全池放大风控。
+
+    配置 maxFailoverAccounts 可覆盖；始终 >=1 且不超过池大小。
+    """
+    try:
+        cap = int(cfg.get("maxFailoverAccounts") or 3)
+    except (TypeError, ValueError):
+        cap = 3
+    cap = max(1, cap)
+    return min(cap, max(1, len(pool.credentials)))
+
+
+# 11140 账号级风控：命中后只终止本次请求，并把该账号加入 pausedAccounts
+# （持久化、立即退出选号），不影响其它账号继续服务。不再用全局暂停标志——
+# 那样会让一个号的风控误伤整池。官方申诉 1-3 工作日，恢复需手动移除暂停。
+_PAUSE_WRITE_LOCK = threading.Lock()
+
+
 def _is_account_restricted(message: Any) -> bool:
     text = str(message or "").lower()
     return any(h in text for h in _RESTRICTED_HINTS)
+
+
+def pause_account_on_restriction(uid: str, cfg: dict[str, Any] | None = None) -> bool:
+    """把命中 11140 的账号加入 pausedAccounts（只停该号，不影响其它号）。
+
+    配置是面板与网关共享的持久化状态，写完即生效；面板卡片会显示「已暂停」。
+    用锁串行化读-改-写，避免并发命中时互相覆盖。
+    """
+    ident = str(uid or "").strip()
+    if not ident:
+        return False
+    with _PAUSE_WRITE_LOCK:
+        cfg = cfg if cfg is not None else _load_cfg()
+        cur = [str(x).strip() for x in (cfg.get("pausedAccounts") or [])
+               if isinstance(x, str) and str(x).strip()]
+        low = {x.lower() for x in cur}
+        # 已暂停或已有能匹配该 uid 的条目（前缀/uin/昵称口径由 is_account_paused 判定）
+        if ident.lower() in low or any(ident.lower().startswith(x) for x in low):
+            return False
+        cur.append(ident)
+        cfg["pausedAccounts"] = cur
+        try:
+            tmp = GW_CONFIG.with_suffix(GW_CONFIG.suffix + ".tmp")
+            tmp.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+            tmp.replace(GW_CONFIG)
+            return True
+        except OSError:
+            return False
 
 
 def client_status(status: int) -> int:
@@ -1439,8 +1603,15 @@ def chat_sync(model: str, payload: dict[str, Any],
     OpenAI 的 message 结构（工具调用、usage 一并保留）。
     """
     cfg = _load_cfg()
+    intl = is_intl_request(model)
     real = resolve_model(model, cfg)
-    cred = POOL.pick(preferred, session_key(payload), model=real)
+    if intl:
+        payload = dict(payload)
+        sys_val = payload.get("system")
+        if not (isinstance(sys_val, str) and sys_val.strip()):
+            payload["system"] = "You are a helpful AI assistant."
+    cred = (POOL.pick(preferred, session_key(payload), model=real, realm="intl")
+            if intl else POOL.pick(preferred, session_key(payload), model=real))
     if not cred:
         return {"error": {"message": "本机没有可用的 WorkBuddy 账号", "type": "overloaded_error"}}
     req: dict[str, Any] = {
@@ -1464,7 +1635,7 @@ def chat_sync(model: str, payload: dict[str, Any],
             req["messages"].append({"role": "user", "content": "tool result: " + str(content or "")})
         else:
             req["messages"].append({"role": "user", "content": content})
-    body = build_upstream_body(req, cfg, real)
+    body = build_upstream_body(req, cfg, real, require_system=(cred.realm == "intl"))
     # Anthropic tools → OpenAI function（build_upstream_body 只认 input_schema，这里补一层）
     oa_tools = payload.get("tools") or []
     if oa_tools and "tools" not in body:
@@ -1479,6 +1650,17 @@ def chat_sync(model: str, payload: dict[str, Any],
             cred = refreshed
             status, res = forward_chat(cfg, cred, POOL.token_for(cred), body)
     if status != 200:
+        if status == 403 and _is_account_restricted(res if isinstance(res, str) else ""):
+            # 命中 11140：暂停该号（持久化）+ 长冷却（让 service.chat 重试时跳过），
+            # 本次返回错误，由上层 for 循环换其他号重试。
+            pause_account_on_restriction(cred.uid, cfg)
+            POOL.mark_limited(cred.uid, ms=24 * 3600_000)
+            _log(f"← {real} account={POOL.label(cred)} 账号受限(11140)，已暂停该号，换其他号重试")
+            # 用 rate_limit_error + retryAfterSeconds 让 service.chat 把它当可重试
+            # 限流处理：mark_account 后 for 循环自动换下一个未冷却账号。
+            return {"error": {"message": '账号受限已暂停，正在切换其他账号 {"retryAfter":14400}',
+                              "type": "rate_limit_error", "status": 403,
+                              "retryAfterSeconds": 14400}}
         if status == 429:
             # 上游 429 是「账号×模型」级：只封这个账号的当前模型，
             # 不能写账号级冷却，否则该账号其它模型（如 deepseek）也被一起停用。
@@ -1554,13 +1736,28 @@ def handle_messages(req: dict[str, Any], preferred: str | None = None
     default_model = str((cfg.get("models") or {}).get("default") or "deepseek-v4.1-flash")
     requested_raw = req.get("model") if isinstance(req.get("model"), str) and req.get("model") else default_model
     requested = re.sub(r"\[1m\]$", "", requested_raw, flags=re.I)
+    intl = is_intl_request(requested)
     requested = _alias_to_real().get(requested, requested)
     wants_stream = req.get("stream") is True
     meta: dict[str, Any] = {}
+    if intl:
+        # 国际站要求 body.messages[0] 为 system；Claude Code 常不带 system，
+        # 这里补一条最小 system，避免 11128 first message is not system prompt。
+        req = dict(req)
+        sys_val = req.get("system")
+        if not (isinstance(sys_val, str) and sys_val.strip()) and not (
+                isinstance(sys_val, list) and any(
+                    isinstance(b, dict) and str(b.get("text") or "").strip() for b in sys_val)):
+            req["system"] = "You are a helpful AI assistant."
 
     # 先用首个候选模型避让模型级冷却：首次选号也可能猜中正在限流的账号。
-    cred = POOL.pick(preferred, session_key(req),
-                     model=model_candidates(requested, cfg)[0])
+    # 普通请求不传 realm（None）：pick 内部按 intlPreferredModels 决定是否优先国际号，
+    # 只有显式 deepseek-intl 别名才强制 realm='intl'。
+    cred = (POOL.pick(preferred, session_key(req),
+                      model=model_candidates(requested, cfg)[0], realm="intl")
+            if intl else
+            POOL.pick(preferred, session_key(req),
+                      model=model_candidates(requested, cfg)[0]))
     if not cred:
         return 503, {"type": "error", "error": {"type": "overloaded_error", "message": "本机没有可用的 WorkBuddy 账号"}}, False, meta
     route = "pin" if preferred else ("sticky" if cfg.get("stickyRouting") else "rotate")
@@ -1575,7 +1772,7 @@ def handle_messages(req: dict[str, Any], preferred: str | None = None
 
     for model in candidates:
         used_model = model
-        body = build_upstream_body(req, cfg, model)
+        body = build_upstream_body(req, cfg, model, require_system=(cred.realm == "intl"))
         started = now_ms()
         status, res = forward_chat(cfg, cred, POOL.token_for(cred), body)
         token_expired = False
@@ -1629,7 +1826,10 @@ def handle_messages(req: dict[str, Any], preferred: str | None = None
                         "message": safe_error(last_message) or "上游内容校验失败"}}, False, meta
 
         if (not mem_hit_sent and cfg.get("stripSystemOnReject")
-                and status == 400 and "11128" in last_message):
+                and status == 400 and "11128" in last_message
+                and cred.realm != "intl"):
+            # 国际站要求必须有 system，丢弃 system 只会触发 first message is not
+            # system prompt；国际号不做这项重试，直接走换号/回落。
             no_sys = {**body, "messages": [m for m in body["messages"] if m.get("role") != "system"]}
             _log(f"   {model} 命中渠道校验(11128)，丢弃 system 重试")
             status, res = forward_chat(cfg, cred, POOL.token_for(cred), no_sys)
@@ -1656,7 +1856,7 @@ def handle_messages(req: dict[str, Any], preferred: str | None = None
             if not preferred:
                 # 只在仍是 401 时继续换号；拿到 403/429/200 就跳出，交给对应分支处理，
                 # 否则会吞掉换号后账号返回的 403 风控（不冷却、下次还选中）。
-                while status == 401 and len(tried) < max(len(POOL.credentials), 1):
+                while status == 401 and len(tried) < _failover_limit(cfg, POOL):
                     nxt = POOL.pick(None, session_key(req), model=model)
                     if not nxt or nxt.uid in tried:
                         # 候选都试过或被冷却：退化为按 cursor 顺序找一个没试过的
@@ -1693,7 +1893,7 @@ def handle_messages(req: dict[str, Any], preferred: str | None = None
         if cfg.get("retryOnRateLimit") and status == 429 and not preferred:
             # 换上来的账号也可能是登录态失效：只按 429 循环会立刻退出，
             # 把 401 当成最终错误返回（后续健康账号没被试过）。
-            while status in (429, 401) and len(tried) < max(len(POOL.credentials), 1):
+            while status in (429, 401) and len(tried) < _failover_limit(cfg, POOL):
                 # 429 只记模型级（账号级会把该账号其它模型一起停掉）；
                 # 401 才是账号级失效，由下面的分支记账号级冷却。
                 reset = parse_rate_limit_reset(last_message)
@@ -1749,14 +1949,22 @@ def handle_messages(req: dict[str, Any], preferred: str | None = None
         # 注意：403 可能发生在第一次请求，也可能在 429 换号循环之后——此时 cur 是
         # 实际返回 403 的账号、tried 已含所有试过的号，必须沿用，不能退回 cred。
         if status == 403 and _is_account_restricted(last_message) and not preferred:
-            POOL.mark_limited(cur.uid, ms=int(cfg.get("authFailureCooldownMs") or 300_000))
-            while len(tried) < max(len(POOL.credentials), 1):
+            # 命中 11140 账号级风控：把该号加入 pausedAccounts（持久化、立即退出
+            # 选号），本次请求继续换其他号重试——用户无感，坏号不再被选中。
+            # 不做全局暂停（一个号的风控不应误伤整池），也不立即返回错误。
+            paused = pause_account_on_restriction(cur.uid, cfg)
+            POOL.mark_limited(cur.uid, ms=24 * 3600_000)  # 内存冷却兜底（最多 24h）
+            _log(f"   {POOL.label(cur)} 账号受限(403/11140)，已暂停该号"
+                 f"{'（写入配置）' if paused else '（已暂停或写配置失败）'}，换其他号重试")
+            status = last_status
+            while len(tried) < _failover_limit(cfg, POOL):
                 nxt = POOL.pick(None, session_key(req), model=model)
                 if not nxt or nxt.uid in tried:
-                    nxt = next((c for c in POOL.credentials if c.uid not in tried), None)
+                    nxt = next((c for c in POOL.credentials
+                                if c.uid not in tried and c.uid != cur.uid), None)
                 if not nxt or nxt.uid in tried:
                     break
-                _log(f"   {POOL.label(cur)} 账号受限(403/11140)，换 {POOL.label(nxt)} 重试")
+                _log(f"   换 {POOL.label(nxt)} 重试")
                 cur = nxt
                 tried.add(nxt.uid)
                 attempt_start = now_ms()
@@ -1767,7 +1975,9 @@ def handle_messages(req: dict[str, Any], preferred: str | None = None
                     meta.update(used_model=model, started=attempt_start, account=POOL.label(cur))
                     return _serve_success(res, model, req, wants_stream, meta)
                 if last_status == 403 and _is_account_restricted(last_message):
-                    POOL.mark_limited(cur.uid, ms=int(cfg.get("authFailureCooldownMs") or 300_000))
+                    # 换到的号也被风控：同样暂停它，继续换（受 _failover_limit 约束）
+                    pause_account_on_restriction(cur.uid, cfg)
+                    POOL.mark_limited(cur.uid, ms=24 * 3600_000)
             status = last_status
 
         if not cfg.get("modelFallback") or status not in FALLBACK_STATUSES:

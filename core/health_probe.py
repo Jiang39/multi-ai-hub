@@ -158,7 +158,7 @@ def classify(status: int, body: str) -> str:
     return "unknown"
 
 
-def probe_account(uid: str, token: str) -> dict[str, Any]:
+def probe_account(uid: str, token: str, intl: bool = False) -> dict[str, Any]:
     """探测单个账号。返回 {state, checked_at, detail}。
 
     state: ok | revoked | unknown。unknown 不覆盖上一次的明确结论。
@@ -178,14 +178,19 @@ def probe_account(uid: str, token: str) -> dict[str, Any]:
             return cached
 
     state, detail = "unknown", ""
+    # 国际号必须打国际站余额接口（打国内站会 401 → 误判 revoked）；
+    # 路径相同、UA 用 axios 抓包口径，与 workbuddy_data.fetch_credits 一致。
+    url = ("https://www.workbuddy.ai/billing/meter/get-user-resource-summary"
+           if intl else BALANCE_URL)
     req = urllib.request.Request(
-        BALANCE_URL,
+        url,
         data=b"{}",
         method="POST",
         headers={
             "authorization": "Bearer " + token,
             "x-user-id": uid,
-            "user-agent": "WorkBuddy",
+            "user-agent": "axios/1.16.1" if intl else "WorkBuddy",
+            "x-domain": "www.workbuddy.ai" if intl else "www.workbuddy.cn",
             "content-type": "application/json",
         },
     )

@@ -63,6 +63,9 @@ ALIAS_ROUTES: dict[str, tuple[tuple[str, str], ...]] = {
     "glm-5.4": (("workbuddy", "glm-5.4"),),
     "kimi-k3.1-pro": (("workbuddy", "kimi-k3-1"),),
     "hy4flash-free": (("workbuddy", "hy4flash-free"),),
+    # 国际版免费 deepseek（x0.00 / V4.1-Flash-1214）；名字原样透传给原生层，
+    # 由 core.workbuddy_native 识别并强制 realm='intl' 选国际号。
+    "deepseek-intl": (("workbuddy", "deepseek-intl"),),
 }
 
 # Claude 系别名 → 统一别名（保留现有客户端配置，不改 base_url 就想切自动路由时）
@@ -582,71 +585,110 @@ PAGE = r"""<!DOCTYPE html>
 <meta charset="utf-8">
 <title>积分中心</title>
 <style>
-  :root { color-scheme: light; --bg:#f5f6f8; --card:#fff; --border:#e8eaed; --text:#1a1d21;
-          --muted:#6b7280; --subtle:#9ca3af; --brand:#4f46e5; --ok:#059669; --warn:#d97706; --hot:#dc2626; }
-  * { box-sizing: border-box; }
-  body { margin:0; padding:24px 28px 44px; font-family:"Inter","Segoe UI","Microsoft YaHei",sans-serif;
-         background:var(--bg); color:var(--text); -webkit-font-smoothing:antialiased; }
+    :root { color-scheme: light;
+    --bg:#f5f7fb; --bg2:#eef2f8; --card:#ffffff; --card-solid:#ffffff;
+    --border:#e3e8f0; --border-strong:#cbd5e1;
+    --text:#334155; --heading:#1e293b; --muted:#64748b; --subtle:#94a3b8;
+    --brand:#4f46e5; --brand2:#0891b2; --ok:#059669; --warn:#d97706; --hot:#dc2626;
+    --shadow:0 6px 20px rgba(15,23,42,.07); --glow:0 0 0 2px rgba(79,70,229,.15); }
+* { box-sizing: border-box; }
+  body { margin:0; padding:28px 32px 48px;
+    font-family:"Inter","Segoe UI","Microsoft YaHei",sans-serif;
+    background:var(--bg); color:var(--text); -webkit-font-smoothing:antialiased; }
   .app { max-width:1500px; margin:0 auto; }
-  header { display:flex; align-items:baseline; justify-content:space-between; gap:12px; margin-bottom:16px; flex-wrap:wrap; }
-  h1 { font-size:20px; font-weight:650; letter-spacing:-.3px; margin:0; }
-  .meta { color:var(--muted); font-size:12px; }
-  .layout { display:grid; grid-template-columns:minmax(0,1.15fr) minmax(0,1fr); gap:16px; align-items:start; }
-  .col { display:flex; flex-direction:column; gap:14px; min-width:0; }
-  .summary-row { display:grid; grid-template-columns:repeat(4,1fr); gap:10px; align-items:stretch; }
+  header { display:flex; align-items:center; gap:12px; margin-bottom:22px; flex-wrap:wrap;
+           padding-bottom:18px; border-bottom:1px solid var(--border); }
+  h1 { font-size:21px; font-weight:700; letter-spacing:-.4px; margin:0;
+       color:var(--heading,#1e293b); }
+  .meta { color:var(--muted); font-size:12px; margin-right:auto; padding-left:6px;
+          border-left:2px solid var(--brand2); }
+  .layout { display:grid; grid-template-columns:minmax(0,1.15fr) minmax(0,1fr); gap:18px; align-items:start; }
+  .col { display:flex; flex-direction:column; gap:16px; min-width:0; }
+  .summary-row { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:10px; align-items:stretch; padding:12px 14px 14px; }
   .kpis, .usage { display:contents; }
-  .kpi { background:var(--card); border:1px solid var(--border); border-radius:12px; padding:14px 16px; }
-  .kpi-label { font-size:11px; color:var(--muted); letter-spacing:.3px; }
-  .kpi-value { font-size:23px; font-weight:650; letter-spacing:-.5px; margin-top:6px; font-variant-numeric:tabular-nums; }
-  .accounts { display:grid; grid-template-columns:repeat(2,1fr); gap:10px; }
-  .acct { background:var(--card); border:1px solid var(--border); border-radius:12px; padding:14px 16px; }
-  .acct-head { display:flex; align-items:center; gap:9px; }
-  .avatar { width:30px; height:30px; border-radius:9px; display:grid; place-items:center; color:#fff;
-            font-size:13px; font-weight:600; flex-shrink:0; }
-  .acct-name { font-size:13px; font-weight:600; }
-  .acct-uin { font-size:11px; color:var(--subtle); font-variant-numeric:tabular-nums; }
-  .edit { cursor:pointer; color:var(--subtle); font-size:14px; line-height:1; padding:2px 4px; border-radius:4px; }
-  .edit:hover { color:var(--brand); background:#eef2ff; }
-  .pause-btn { margin-left:auto; cursor:pointer; font-size:11px; line-height:1; padding:3px 8px;
-               border:1px solid var(--border); border-radius:6px; background:#fff; color:var(--muted); }
-  .pause-btn:hover { color:var(--brand); border-color:var(--brand); }
-  .acct-value { font-size:22px; font-weight:650; letter-spacing:-.4px; margin-top:13px; font-variant-numeric:tabular-nums; }
-  .acct-value span { font-size:12px; color:var(--muted); font-weight:400; }
-  .bar { height:5px; background:#eef0f3; border-radius:3px; margin-top:10px; overflow:hidden; }
-  .bar>i { display:block; height:100%; border-radius:3px; }
-  .acct-foot { display:flex; justify-content:space-between; font-size:11px; color:var(--muted); margin-top:7px; }
-  .acct-flow { font-size:11px; color:var(--muted); margin-top:5px; padding-top:5px; border-top:1px solid var(--border); }
-  .usage-card { background:var(--card); border:1px solid var(--border); border-radius:12px; padding:14px 16px; }
-  .usage-label { font-size:11px; color:var(--muted); letter-spacing:.3px; }
-  .usage-value { font-size:23px; font-weight:650; letter-spacing:-.5px; margin-top:6px; font-variant-numeric:tabular-nums; }
-  .panel { background:var(--card); border:1px solid var(--border); border-radius:12px; overflow:hidden; }
-  .panel-head { padding:12px 14px; border-bottom:1px solid var(--border); display:flex; justify-content:space-between; align-items:center; gap:10px; flex-wrap:wrap; }
-  .panel-title { font-size:14px; font-weight:600; }
+  .summary-row .kpi { min-width:0; }
+  .summary-row .usage-card { min-width:0; }
+  .kpi { background:var(--card);
+         border:1px solid var(--border); border-radius:16px; padding:16px 18px;
+         box-shadow:var(--shadow); backdrop-filter:blur(14px); position:relative; overflow:hidden; }
+  .kpi::before { content:""; position:absolute; inset:0 0 auto 0; height:2px; background:var(--brand); opacity:.65; }
+  .kpi-label { font-size:11px; color:var(--muted); letter-spacing:.5px; text-transform:uppercase; }
+  .kpi-value { font-size:25px; font-weight:700; letter-spacing:-.6px; margin-top:8px;
+               font-variant-numeric:tabular-nums; color:#1e293b; }
+  .accounts { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:10px; padding:12px 14px 14px; }
+  .acct { background:var(--card-solid,#fff); border:1px solid var(--border); border-radius:11px;
+          padding:10px 12px; min-width:0; }
+  .acct.paused-row { opacity:.6; }
+  .acct-head { display:flex; align-items:center; gap:6px; }
+  .acct-name { font-size:12px; font-weight:700; color:var(--heading,#1f2937);
+               overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .acct-uin { font-size:10px; color:var(--subtle); font-variant-numeric:tabular-nums;
+              overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .edit { cursor:pointer; color:var(--subtle); font-size:12px; line-height:1; padding:2px 4px; border-radius:5px; margin-left:auto; }
+  .edit:hover { color:var(--brand); background:rgba(79,70,229,.10); }
+  .pause-btn { cursor:pointer; font-size:10px; line-height:1; padding:3px 6px;
+               border:1px solid var(--border-strong); border-radius:6px; background:rgba(148,163,184,.08); color:var(--muted); }
+  .pause-btn:hover { color:var(--hot); border-color:var(--hot); }
+  .priority-btn.on { color:var(--brand); border-color:var(--brand); background:rgba(79,70,229,.08); }
+  .acct-refresh { cursor:pointer; font-size:12px; line-height:1; padding:3px 6px;
+                  border:1px solid var(--border-strong); border-radius:6px; background:rgba(79,70,229,.06); color:var(--brand); }
+  .acct-refresh:hover { background:var(--brand); color:#fff; }
+  .acct-refresh:disabled { opacity:.5; cursor:default; }
+  .acct-mid { display:flex; align-items:baseline; justify-content:space-between; gap:6px; margin-top:7px; }
+  .acct-value { font-size:17px; font-weight:700; font-variant-numeric:tabular-nums; color:#1e293b; }
+  .acct-value small { font-size:10px; color:var(--muted); font-weight:400; }
+  .acct-flow { font-size:11px; white-space:nowrap; font-variant-numeric:tabular-nums; }
+  .acct-flow b { font-size:11px; }
+  .usage-card { background:var(--card);
+                border:1px solid var(--border); border-radius:16px; padding:16px 18px;
+                box-shadow:var(--shadow); backdrop-filter:blur(14px); }
+  .usage-label { font-size:11px; color:var(--muted); letter-spacing:.5px; text-transform:uppercase; }
+  .usage-value { font-size:20px; font-weight:700; letter-spacing:-.6px; margin-top:8px;
+                 font-variant-numeric:tabular-nums; color:#1e293b; }
+  .panel { background:var(--card); border:1px solid var(--border); border-radius:16px; overflow:hidden;
+           box-shadow:var(--shadow); backdrop-filter:blur(14px); }
+  .panel-head { padding:14px 18px; border-bottom:1px solid var(--border); display:flex; justify-content:space-between;
+                align-items:center; gap:10px; flex-wrap:wrap;
+                background:var(--th-bg); }
+  .panel-title { font-size:14px; font-weight:700; color:var(--heading,#1f2937); letter-spacing:.2px; }
   .panel-note { font-size:11px; color:var(--subtle); }
   .table-wrap { overflow-x:auto; }
   table { width:100%; border-collapse:collapse; font-size:12px; }
-  th { text-align:left; font-weight:500; color:var(--muted); background:#fafbfc; padding:9px 12px;
-       border-bottom:1px solid var(--border); white-space:nowrap; }
-  td { padding:10px 12px; border-bottom:1px solid #f1f2f4; white-space:nowrap; }
+  th { text-align:left; font-weight:600; color:var(--muted); background:rgba(148,163,184,.06); padding:10px 14px;
+       border-bottom:1px solid var(--border); white-space:nowrap; font-size:11px; text-transform:uppercase; letter-spacing:.4px; }
+  td { padding:11px 14px; border-bottom:1px solid var(--border); white-space:nowrap; color:var(--text); }
+  tr:hover td { background:rgba(79,70,229,.05); }
+  tr.paused-row td { opacity:.55; }
   tr:last-child td { border-bottom:0; }
   .num { text-align:right; font-variant-numeric:tabular-nums; }
-  .badge { display:inline-flex; align-items:center; gap:6px; padding:3px 9px; border-radius:6px; font-size:11px; font-weight:500; }
-  .badge.ok { background:#ecfdf5; color:var(--ok); }
-  .badge.warn { background:#fffbeb; color:var(--warn); }
-  .badge.hot { background:#fef2f2; color:var(--hot); }
-  .dot { width:6px; height:6px; border-radius:50%; background:currentColor; flex-shrink:0; }
+  .badge { display:inline-flex; align-items:center; gap:6px; padding:4px 10px; border-radius:7px; font-size:11px; font-weight:600; }
+  .badge.ok { background:rgba(52,211,153,.12); color:var(--ok); }
+  .badge.warn { background:rgba(251,191,36,.12); color:var(--warn); }
+  .badge.hot { background:rgba(248,113,113,.12); color:var(--hot); }
+  .dot { width:6px; height:6px; border-radius:50%; background:currentColor; flex-shrink:0; box-shadow:0 0 8px currentColor; }
   .recover { color:var(--hot); font-size:11px; margin-left:7px; font-variant-numeric:tabular-nums; }
   .err { color:var(--hot); font-size:12px; }
   .dim { color:var(--subtle); font-size:12px; }
-  .empty { padding:24px 14px; text-align:center; color:var(--subtle); font-size:12px; }
-  header button { padding:7px 14px; border-radius:7px; border:1px solid var(--border); background:var(--brand); color:#fff; cursor:pointer; font-size:12px; }
-  header button:disabled { opacity:.5; cursor:default; }
-  .modal-mask { position:fixed; inset:0; background:rgba(15,23,42,.45); display:flex; align-items:center; justify-content:center; z-index:100; }
-  .modal { background:#fff; border-radius:12px; padding:20px; width:min(460px,92vw); box-shadow:0 20px 60px rgba(0,0,0,.2); }
+  .empty { padding:28px 14px; text-align:center; color:var(--subtle); font-size:12px; }
+  header button { padding:8px 15px; border-radius:9px; border:1px solid var(--border-strong);
+                  background:var(--brand); color:#fff; cursor:pointer; font-size:12px; font-weight:600;
+                  transition:background .15s,transform .12s,box-shadow .15s; }
+  header button:hover { background:#4338ca; transform:translateY(-1px); box-shadow:var(--glow); }
+  header button:disabled { opacity:.45; cursor:default; transform:none; }
+  .modal-mask { position:fixed; inset:0; background:rgba(15,23,42,.35); backdrop-filter:blur(4px);
+                display:flex; align-items:center; justify-content:center; z-index:100; }
+  .modal { background:var(--card); border:1px solid var(--border-strong);
+           border-radius:18px; padding:22px; width:min(500px,92vw); box-shadow:0 28px 80px rgba(0,0,0,.55); }
+  .modal textarea { background:#fff; color:var(--text); border:1px solid var(--border-strong); border-radius:10px; resize:vertical; }
+  .modal textarea:focus { outline:none; border-color:var(--brand); box-shadow:var(--glow); }
   .modal-x { cursor:pointer; font-size:18px; color:var(--muted); }
-  .modal button { padding:10px 18px; border-radius:8px; border:0; background:var(--brand); color:#fff; cursor:pointer; font-size:13px; }
+  .modal-x:hover { color:var(--hot); }
+  .modal button { padding:10px 18px; border-radius:9px; border:0; background:var(--brand);
+                  color:#fff; cursor:pointer; font-size:13px; font-weight:600; }
+  .modal button:hover { filter:brightness(1.1); }
   .modal button:disabled { opacity:.5; cursor:default; }
-  @media (max-width:1100px){ .layout{grid-template-columns:1fr} .summary-row,.accounts{grid-template-columns:repeat(2,1fr)} .kpi-value,.usage-value{font-size:19px} }
+  @media (max-width:1100px){ .layout{grid-template-columns:1fr} .summary-row{grid-template-columns:repeat(2,1fr)} .kpi-value,.usage-value{font-size:20px} }
+
 </style>
 </head>
 <body>
@@ -654,9 +696,10 @@ PAGE = r"""<!DOCTYPE html>
 <header>
   <h1>积分中心</h1>
   <div class="meta" id="meta">加载中…</div>
-  <button id="refresh-btn" onclick="manualRefresh()" style="background:#4f46e5;margin-right:8px">↻ 刷新余额</button>
-  <button id="checkin-btn" onclick="manualCheckin()" style="background:#059669;margin-right:8px">✓ 手动签到</button>
+  <button id="refresh-btn" onclick="manualRefresh()">↻ 刷新余额</button>
+  <button id="checkin-btn" onclick="manualCheckin()">✓ 手动签到</button>
   <button id="login-btn" onclick="loginStart()">＋ 登录新号</button>
+  <button id="import-btn" onclick="openImport()">⇩ 导入账号 JSON</button>
 </header>
 <div id="login-modal" class="modal-mask" style="display:none">
   <div class="modal">
@@ -664,24 +707,41 @@ PAGE = r"""<!DOCTYPE html>
       <span class="modal-x" onclick="closeLogin()">×</span></div>
     <div class="panel-note" style="margin:12px 0">官方登录页会自动打开，扫码或输入验证码完成登录；本页会自动检测并加入账号池。若页面没有弹出，点下方备用链接。要连续登录多个号，再点顶部「＋ 登录新号」。</div>
     <button id="login-open" onclick="loginStart()" disabled>正在获取登录链接…</button>
-    <a id="login-fallback" href="#" target="_blank" rel="noopener" style="display:none;margin-top:10px;color:#4f46e5">登录页未弹出？点这里打开</a>
+    <a id="login-fallback" href="#" target="_blank" rel="noopener" style="display:none;margin-top:10px;color:var(--brand2)">登录页未弹出？点这里打开</a>
     <div id="login-status" class="panel-note" style="margin-top:14px">准备中…</div>
+  </div>
+</div>
+<div id="import-modal" class="modal-mask" style="display:none">
+  <div class="modal">
+    <div class="panel-head"><span class="panel-title">导入账号 JSON</span>
+      <span class="modal-x" onclick="closeImport()">×</span></div>
+    <div class="panel-note" style="margin:12px 0">粘贴令牌 JSON（单个对象或数组皆可，支持 access_token/accessToken、expires_at 秒时间戳）。提交后自动加入反代池、面板、签到和保活。凭据只存本机，不会提交到仓库。</div>
+    <textarea id="import-json" rows="8" style="width:100%;box-sizing:border-box;font-family:monospace;font-size:12px" placeholder='[{"uid":"...","access_token":"...","refresh_token":"...","expires_at":...,"nickname":"...","domain":"..."}]'></textarea>
+    <div style="margin-top:12px;display:flex;gap:8px;align-items:center">
+      <button id="import-submit" onclick="submitImport()">导入并启用</button>
+      <span id="import-status" class="panel-note"></span>
+    </div>
   </div>
 </div>
 <div class="layout">
   <div class="col">
-    <div class="summary-row">
-      <div class="kpis" id="kpis"></div>
-      <div class="usage" id="usage"></div>
+    <div class="panel">
+      <div class="panel-head"><span class="panel-title">账号列表</span><span class="panel-note" id="accounts-meta"></span></div>
+      <div class="accounts" id="accounts"><div class="dim">加载中…</div></div>
     </div>
-    <div class="accounts" id="accounts"><div class="dim">加载中…</div></div>
   </div>
   <div class="col">
+    <div class="panel">
+      <div class="panel-head"><span class="panel-title">额度总览</span><span class="panel-note" id="meta-inline"></span></div>
+      <div class="summary-row">
+        <div class="kpis" id="kpis"></div>
+        <div class="usage" id="usage"></div>
+      </div>
+    </div>
     <div class="panel">
       <div class="panel-head"><span class="panel-title">模型限流状态</span><span class="panel-note" id="status-meta"></span></div>
       <div id="model-status" class="dim" style="padding:14px">加载中…</div>
     </div>
-  </div>
   </div>
 </div>
 <script>
@@ -712,21 +772,77 @@ async function togglePause(uid, paused) {
     await load();
   } catch(e) { alert('暂停反代设置失败: '+e); }
 }
-function avatar(name, key) {
-  const idx = [...String(key)].reduce((a,c)=>a+c.charCodeAt(0),0) % PALETTE.length;
-  const text = (aliasOf(key,name) || '?').trim().slice(0,1).toUpperCase();
-  return `<span class="avatar" style="background:${PALETTE[idx]}">${text}</span>`;
+async function togglePriority(uid, priority) {
+  try {
+    const r = await (await fetch('/api/priority', {method:'POST', headers:{'content-type':'application/json'},
+      body: JSON.stringify({uid, priority})})).json();
+    if (!r.ok) throw new Error(r.error || '保存失败');
+    await load();
+  } catch(e) { alert('优先使用设置失败: '+e); }
+}
+async function refreshAccount(uid, btn) {
+  if (btn.disabled) return;
+  // 单账号刷新会重建整个列表，先禁用所有刷新按钮，避免并发点击时旧 DOM 引用失效。
+  const allBtns = [...document.querySelectorAll('.acct-refresh')];
+  allBtns.forEach(b => { b.disabled = true; });
+  btn.textContent = '…';
+  try {
+    const row = await (await fetch('/api/account/refresh', {
+      method:'POST', headers:{'content-type':'application/json'},
+      body: JSON.stringify({uid})})).json();
+    if (row.error) throw new Error(row.error);
+    // 只替换 CACHE 里这一行，再重渲染列表（保证排序正确）；按钮随 DOM 重建自然恢复。
+    if (CACHE.overview && Array.isArray(CACHE.overview.accounts)) {
+      const i = CACHE.overview.accounts.findIndex(r => String(r.uid) === String(uid));
+      if (i >= 0) CACHE.overview.accounts[i] = row;
+    }
+    renderCredits(CACHE.overview || {accounts:[row]});
+  } catch(e) {
+    alert('单账号刷新失败: ' + e);
+    // DOM 未重建（失败路径）：恢复所有按钮。
+    document.querySelectorAll('.acct-refresh').forEach(b => { b.disabled = false; b.textContent = '⟳'; });
+  }
 }
 let CACHE = {};
-function renderCredits(data) {
-  CACHE.overview = data;
+function sortAccounts(rows) {
   // 暂停反代的账号排到最后；其余按余额从高到低排序
-  const rows = [...(data.accounts || [])].sort((a,b) => {
+  return [...(rows || [])].sort((a,b) => {
     if (!!a.paused !== !!b.paused) return a.paused ? 1 : -1;
     const ar = typeof a.remain === 'number' ? a.remain : -1;
     const br = typeof b.remain === 'number' ? b.remain : -1;
     return br - ar;
   });
+}
+function renderAccountRows(rows, meta) {
+  const sorted = sortAccounts(rows);
+  document.getElementById('accounts').innerHTML = sorted.map(r => {
+    const key = r.key || r.platform + ':' + r.uid;
+    const pauseBtn = `<button class="pause-btn" title="${r.paused?'恢复反代':'暂停反代（积分不计入总剩余）'}" onclick="togglePause('${r.uid}', ${r.paused?'false':'true'})">${r.paused?'▶ 恢复':'⏸ 暂停'}</button>`;
+    const prioBtn = `<button class="pause-btn priority-btn ${r.priority?'on':''}" title="优先使用：打开后优先消耗该账号额度，低于阈值时自动换其他账号" onclick="togglePriority('${r.uid}', ${r.priority?'false':'true'})">${r.priority?'★ 优先':'☆ 优先'}</button>`;
+    const name = aliasOf(key, r.label || r.uid);
+    const refreshBtn = `<button class="acct-refresh" title="只刷新这个账号的余额" onclick="refreshAccount('${r.uid}', this)">⟳</button>`;
+    const toolbar = `<span class="edit" title="备注名" onclick="editAlias('${key}', '${(r.label||'').replace(/'/g,"")}')">✎</span>${refreshBtn}${prioBtn}${pauseBtn}`;
+    if (r.health === 'revoked') return `<div class="acct paused-row"><div class="acct-head"><div style="min-width:0"><div class="acct-name" title="${name}">${name}</div></div>${toolbar}</div><div class="err" style="margin-top:8px">登录态已吊销，请重新登录</div></div>`;
+    if (!r.ok) return `<div class="acct paused-row"><div class="acct-head"><div style="min-width:0"><div class="acct-name" title="${name}">${name}</div></div>${toolbar}</div><div class="err" style="margin-top:8px">${r.error||'查询失败'}</div></div>`;
+    const hasRemain = typeof r.remain === 'number' && isFinite(r.remain);
+    const hasTotal = typeof r.total === 'number' && isFinite(r.total) && r.total > 0;
+    const g = Number(r.gained_today || 0), s = Number(r.spent_today || 0);
+    const flow = (g || s) ? `<div class="acct-flow">今日 <b style="color:var(--ok)">+${fmt(g)}</b> <b style="color:var(--hot)">-${fmt(s)}</b></div>` : '';
+    let value;
+    if (r.state === 'no_packages') value = '<span class="acct-value" style="font-size:13px;color:var(--muted)">— 上游未返回积分</span>';
+    else if (!hasRemain) value = '<span class="acct-value" style="font-size:13px;color:var(--muted)">— 无数值接口</span>';
+    else value = `<span class="acct-value">${fmt(r.remain)}</span>${hasTotal?`<small>/${fmt(r.total)}</small>`:''}`;
+    return `<div class="acct ${r.paused?'paused-row':''}" title="${r.uin||r.uid||''}">
+      <div class="acct-head"><div style="min-width:0"><div class="acct-name" title="${name}${r.priority?' · 优先':''}">${name}${r.priority?' <span style="color:var(--brand)">★</span>':''}</div><div class="acct-uin">${r.uin||r.uid||''}</div></div>${toolbar}</div>
+      <div class="acct-mid">${value}${flow}</div>
+      ${r.paused?'<div class="panel-note" style="color:var(--warn);margin-top:5px">已暂停反代</div>':''}
+    </div>`;
+  }).join('');
+  if (meta !== undefined) document.getElementById('accounts-meta').textContent = meta;
+}
+function renderCredits(data) {
+  CACHE.overview = data;
+  const rows = sortAccounts(data.accounts);
   // 四态：ok=真实积分、no_packages=上游未返回积分包（不等于 0）、
   // error=查询失败、unknown=本地没有数值。汇总只对 ok 求和，避免把未知当 0。
   const ok = rows.filter(r => !r.paused && r.ok && r.state === 'ok' && typeof r.remain === 'number' && isFinite(r.remain));
@@ -736,56 +852,26 @@ function renderCredits(data) {
   document.getElementById('kpis').innerHTML = [
     ['总剩余', ok.length ? fmt(remain) : '—'],
   ].map(([label,value]) => `<div class="kpi"><div class="kpi-label">${label}</div><div class="kpi-value">${value}</div></div>`).join('');
-  document.getElementById('accounts').innerHTML = rows.map(r => {
-    const key = r.key || r.platform + ':' + r.uid;
-    const pauseBtn = `<button class="pause-btn" title="${r.paused?'恢复反代':'暂停反代（积分不计入总剩余）'}" onclick="togglePause('${r.uid}', ${r.paused?'false':'true'})">${r.paused?'▶ 恢复':'⏸ 暂停'}</button>`;
-    const head = `<div class="acct-head">${avatar(r.label,key)}
-        <div><div class="acct-name">${aliasOf(key,r.label||r.uid)}</div><div class="acct-uin">${r.uin||r.uid||''}</div></div>
-        <span class="edit" title="备注名" onclick="editAlias('${key}', '${(r.label||'').replace(/'/g,"")}')">✎</span>
-        ${pauseBtn}
-      </div>`;
-    const pausedNote = r.paused ? `<div class="panel-note" style="color:var(--warn)">已暂停反代，积分不计入总剩余</div>` : '';
-    if (r.health === 'revoked') return `<div class="acct">${head}<div class="err" style="margin-top:12px">登录态已吊销，请重新登录</div><div class="panel-note">本地令牌未过期不代表上游会话有效，需客户端重新登录</div>${pausedNote}</div>`;
-    if (!r.ok) return `<div class="acct">${head}<div class="err" style="margin-top:12px">${r.error||'查询失败'}</div>${pausedNote}</div>`;
-    if (r.state === 'no_packages') return `<div class="acct">${head}<div class="acct-value" style="font-size:14px;font-weight:500;color:var(--muted)">— 上游未返回积分</div><div class="panel-note">接口成功但未返回积分包；可能本区间无请求或账号未开通计费，不代表余额为 0</div>${pausedNote}</div>`;
-    const hasRemain = typeof r.remain === 'number' && isFinite(r.remain);
-    const hasTotal = typeof r.total === 'number' && isFinite(r.total) && r.total > 0;
-    const hasUsed = typeof r.used === 'number' && isFinite(r.used);
-    const pct = hasTotal && hasRemain ? r.remain/r.total*100 : 0;
-    const color = pct>50 ? 'var(--brand)' : pct>20 ? 'var(--warn)' : 'var(--hot)';
-    const value = hasRemain
-      ? `${fmt(r.remain)}<span>${hasTotal ? ' / '+fmt(r.total) : ' 无总额度'}</span>`
-      : `<span style="font-size:14px">— 该平台无数值余额接口</span>`;
-    const g = Number(r.gained_today || 0), s = Number(r.spent_today || 0);
-    const flow = (g || s)
-      ? `<div class="acct-flow">今日 <b style="color:var(--ok)">+${fmt(g)}</b> <b style="color:var(--hot)">-${fmt(s)}</b></div>`
-      : '';
-    const foot = hasTotal
-      ? `<span>剩余 ${pct.toFixed(1)}%</span><span>已用 ${hasUsed ? fmt(r.used) : '—'}</span>`
-      : `<span>${hasUsed ? '已用 '+fmt(r.used) : (r.detail || '无已用数据')}</span>`;
-    return `<div class="acct">${head}
-      <div class="acct-value" style="${hasRemain?'':'font-size:14px;font-weight:500;color:var(--muted)'}">${value}</div>
-      ${hasTotal ? `<div class="bar"><i style="width:${pct.toFixed(1)}%;background:${color}"></i></div>` : ''}
-      <div class="acct-foot">${foot}</div>
-      ${flow}
-      ${pausedNote}
-    </div>`;
-  }).join('');
   const us = CACHE.usage || u;
   document.getElementById('usage').innerHTML = [
     ['今日', us.today, us.gains_today],
     ['近 7 天', us.last7, us.gains_last7],
     ['近 30 天', us.last30, us.gains_last30],
   ].map(([label,spent,gain]) => `<div class="usage-card"><div class="usage-label">${label}</div><div class="usage-value">-${fmt(spent)} <span style="font-size:13px;color:var(--ok)">+${fmt(gain)}</span></div></div>`).join('');
+  renderAccountRows(rows, rows.length + ' 个账号');
 }
 function renderModelStatus(d) {
   const el = document.getElementById('model-status');
   const items = d.modelStatus || [];
   const credits = (CACHE.overview?.accounts) || [];
   document.getElementById('status-meta').textContent = '手动刷新';
-  if (!items.length) { el.innerHTML = '<div class="empty">暂无限流数据（网关无 429 记录时为空）</div>'; return; }
+  // 只展示正在限流的账号：正常账号不占行数，模型没有任何限流账号时整行隐藏。
+  const limitedItems = items
+    .map(s => ({ ...s, cells: (s.cells || []).filter(c => c.state === 'limited') }))
+    .filter(s => s.cells.length);
+  if (!limitedItems.length) { el.innerHTML = '<div class="empty">当前没有账号处于限流状态</div>'; return; }
   el.innerHTML = '<div class="table-wrap"><table><thead><tr><th>模型</th><th>账号</th><th>状态</th><th class="num">剩余</th><th class="num">消耗</th></tr></thead><tbody>' +
-    items.flatMap(s => {
+    limitedItems.flatMap(s => {
       const free = /hy4flash|free/i.test(s.model);
       return (s.cells || []).map((c, i) => {
         // 设备授权的新号可能没有 uin，矩阵的 account 就是 uid；两种都要匹配
@@ -907,6 +993,38 @@ function closeLogin() {
   document.getElementById('login-modal').style.display = 'none';
   // 后台轮询继续，不打断正在进行的登录。
 }
+// --- 粘贴 JSON 导入账号：反代 + 面板 + 签到 + 保活一次完成 ---
+function openImport() {
+  document.getElementById('import-modal').style.display = 'flex';
+  document.getElementById('import-status').textContent = '';
+}
+function closeImport() {
+  document.getElementById('import-modal').style.display = 'none';
+}
+async function submitImport() {
+  const btn = document.getElementById('import-submit');
+  const st = document.getElementById('import-status');
+  const raw = document.getElementById('import-json').value.trim();
+  if (!raw) { st.textContent = '请先粘贴 JSON'; return; }
+  let payload;
+  try { payload = JSON.parse(raw); }
+  catch(e) { st.textContent = 'JSON 解析失败：' + e.message; return; }
+  btn.disabled = true; st.textContent = '正在导入…';
+  try {
+    const r = await (await fetch('/api/import-credential', {method:'POST',
+      headers:{'content-type':'application/json'},
+      body: JSON.stringify({payload})})).json();
+    if (r.ok) {
+      const n = (r.imported||[]).length;
+      st.textContent = `已导入 ${n} 个账号${r.errors&&r.errors.length?('，'+r.errors.length+' 个失败'):''}`;
+      document.getElementById('import-json').value = '';
+      await load(true);
+    } else {
+      st.textContent = r.error || ('导入失败：' + (r.errors||[]).join('；'));
+    }
+  } catch(e) { st.textContent = '导入失败：' + e; }
+  finally { btn.disabled = false; }
+}
 async function load(force) {
   const overviewUrl = force ? '/api/overview?force=1' : '/api/overview';
   const [overview, models, usage] = await Promise.all([
@@ -924,12 +1042,66 @@ async function manualRefresh() {
   if (btn.disabled) return;
   btn.disabled = true; btn.textContent = '↻ 刷新中…';
   meta.textContent = '正在查询各账号余额…';
+  let finished = false;
   try {
-    await load(true);  // 强制清余额短缓存，拿最新数据
-    meta.textContent = '✓ 已刷新 · ' + (CACHE.overview?.at || '') + ' · 手动刷新';
+    // SSE：后端逐账号查余额，每查完一个就推送，前端只更新那张卡，其余保持原样。
+    const resp = await fetch('/api/refresh/stream', {cache:'no-store'});
+    if (!resp.ok) throw new Error('HTTP ' + resp.status);
+    const reader = resp.body.getReader();
+    const decoder = new TextDecoder();
+    let buf = '';
+    const base = [...(CACHE.overview?.accounts || [])];
+    const byKey = new Map(base.map((r, i) => [String(r.key || r.uid || r.platform + ':' + i), i]));
+    const rows = base.map(r => ({...r}));
+    while (true) {
+      const {done, value} = await reader.read();
+      if (done) break;
+      buf += decoder.decode(value, {stream:true});
+      let idx;
+      while ((idx = buf.indexOf('\n\n')) >= 0) {
+        const chunk = buf.slice(0, idx); buf = buf.slice(idx + 2);
+        const line = chunk.split('\n').find(l => l.startsWith('data: '));
+        if (!line) continue;
+        let ev; try { ev = JSON.parse(line.slice(6)); } catch(e) { continue; }
+        if (ev.error) throw new Error(ev.error);
+        if (ev.row) {
+          const k = String(ev.row.key || ev.row.uid || ev.row.platform);
+          const pos = byKey.get(k);
+          if (pos !== undefined) rows[pos] = ev.row;
+          else { byKey.set(k, rows.length); rows.push(ev.row); }
+          renderAccountRows(rows, `已更新 ${ev.done}/${ev.total} · 刷新中…`);
+          meta.textContent = `正在查询各账号余额… ${ev.done}/${ev.total}`;
+        }
+        if (ev.done === true) {
+          // 全部账号查完：拉一次完整快照更新汇总数字/今日收益/限流状态。
+          const [overview, models, usage] = await Promise.all([
+            fetch('/api/overview', {cache:'no-store'}).then(r=>r.json()),
+            fetch('/api/models', {cache:'no-store'}).then(r=>r.json()),
+            fetch('/api/usage', {cache:'no-store'}).then(r=>r.json()),
+          ]);
+          CACHE.usage = usage;
+          renderCredits(overview);
+          renderModelStatus(models);
+          meta.textContent = '✓ 已刷新 · ' + (overview.at || '') + ' · 手动刷新';
+          finished = true;
+        }
+      }
+    }
+    // 流读完但没收到完成事件：兜底拉一次快照，不能让用户停在「刷新中」。
+    if (!finished) {
+      const [overview, models, usage] = await Promise.all([
+        fetch('/api/overview', {cache:'no-store'}).then(r=>r.json()),
+        fetch('/api/models', {cache:'no-store'}).then(r=>r.json()),
+        fetch('/api/usage', {cache:'no-store'}).then(r=>r.json()),
+      ]);
+      CACHE.usage = usage;
+      renderCredits(overview); renderModelStatus(models);
+      meta.textContent = '✓ 已刷新 · ' + (overview.at || '') + ' · 手动刷新';
+    }
   } catch(e) {
     meta.textContent = '刷新失败: ' + e;
   } finally {
+    // 只有全部数据接收并处理完（含汇总更新）才恢复按钮。
     btn.disabled = false; btn.textContent = '↻ 刷新余额';
   }
 }
@@ -995,6 +1167,10 @@ class LocalOnlyMixin:
         return data
 
 
+_REFRESH_LAST_AT = 0.0  # 全量余额刷新的最小间隔节流（30s）
+_REFRESH_THROTTLE_LOCK = threading.Lock()
+
+
 class PanelHandler(LocalOnlyMixin, BaseHTTPRequestHandler):
     svc: HubService
 
@@ -1016,6 +1192,51 @@ class PanelHandler(LocalOnlyMixin, BaseHTTPRequestHandler):
             self.wfile.write(body)
         except (ConnectionAbortedError, ConnectionResetError, BrokenPipeError, OSError):
             pass
+
+    def _stream_refresh(self) -> None:
+        """SSE：逐账号查余额，每查完一个立即推送 row，前端逐条渲染。"""
+        # 节流：连续刷新会重复打 24 个余额接口（共用出口风控风险），30s 内只放行一次。
+        global _REFRESH_LAST_AT
+        _now = time.monotonic()
+        # check-and-set 必须原子：并发双击/多标签页同时刷新时只能放行一个。
+        with _REFRESH_THROTTLE_LOCK:
+            throttled = _REFRESH_LAST_AT and _now - _REFRESH_LAST_AT < 30
+            if not throttled:
+                _REFRESH_LAST_AT = _now
+        if throttled:
+            self.send_response(200)
+            self.send_header("content-type", "text/event-stream; charset=utf-8")
+            self.send_header("cache-control", "no-cache")
+            self.end_headers()
+            try:
+                self.wfile.write(("data: " + json.dumps(
+                    {"error": "刷新太频繁，请 30 秒后再试"}, ensure_ascii=False) + "\n\n").encode("utf-8"))
+                self.wfile.flush()
+            except OSError:
+                pass
+            return
+        self.send_response(200)
+        self.send_header("content-type", "text/event-stream; charset=utf-8")
+        self.send_header("cache-control", "no-cache")
+        self.send_header("x-accel-buffering", "no")
+        self.end_headers()
+
+        def push(obj: dict) -> None:
+            try:
+                self.wfile.write(("data: " + json.dumps(obj, ensure_ascii=False) + "\n\n").encode("utf-8"))
+                self.wfile.flush()
+            except (ConnectionAbortedError, ConnectionResetError, BrokenPipeError, OSError):
+                pass
+
+        def on_row(row: dict, done: int, total: int) -> None:
+            push({"row": row, "done": done, "total": total})
+
+        try:
+            snap = self.svc.snapshot_credits(force=True, on_row=on_row)
+            push({"done": True, "at": snap.get("at", ""),
+                  "usage": snap.get("usage"), "gains": snap.get("gains")})
+        except Exception as exc:
+            push({"error": str(exc)[:200]})
 
     def do_GET(self) -> None:  # noqa: N802
         self._req_id()
@@ -1039,6 +1260,8 @@ class PanelHandler(LocalOnlyMixin, BaseHTTPRequestHandler):
         elif path == "/api/overview":
             force = "force=1" in urlparse(self.path).query
             self._json(self.svc.snapshot_credits(force=force))
+        elif path == "/api/refresh/stream":
+            self._stream_refresh()
         elif path == "/api/status":
             self._json(self.svc.status())
         elif path == "/api/usage":
@@ -1123,7 +1346,16 @@ class PanelHandler(LocalOnlyMixin, BaseHTTPRequestHandler):
         path = urlparse(self.path).path
         if self._reject_foreign_request():
             return
-        if path == "/api/aliases":
+        if path == "/api/refresh/stream":
+            # SSE：同步逐账号查余额，每查完一个立即推送，前端逐条渲染。
+            self._stream_refresh()
+            return
+        elif path == "/api/account/refresh":
+            data = self._read_body()
+            if data is None:
+                return
+            self._json(self.svc.refresh_account(str(data.get("uid", ""))))
+        elif path == "/api/aliases":
             data = self._read_body()
             if data is None:
                 return
@@ -1134,6 +1366,12 @@ class PanelHandler(LocalOnlyMixin, BaseHTTPRequestHandler):
                 return
             from core.service import set_account_paused
             self._json(set_account_paused(str(data.get("uid", "")), bool(data.get("paused"))))
+        elif path == "/api/priority":
+            data = self._read_body()
+            if data is None:
+                return
+            from core.service import set_account_priority
+            self._json(set_account_priority(str(data.get("uid", "")), bool(data.get("priority"))))
         elif path == "/api/login/start":
             from core import device_login
             self._json(device_login.start())
@@ -1143,6 +1381,14 @@ class PanelHandler(LocalOnlyMixin, BaseHTTPRequestHandler):
                 return
             from core import device_pool
             self._json(device_pool.install(data, str(data.get("label") or "")))
+        elif path == "/api/import-credential":
+            # 粘贴令牌 JSON → 反代池 + 面板 + 签到 + 保活，一次完成。
+            # 前端把用户原文解析后包成 {"payload": ...}，这里不碰原始字符串。
+            data = self._read_body()
+            if data is None:
+                return
+            from core import credential_import
+            self._json(credential_import.import_accounts(data.get("payload")))
         elif path == "/api/checkin":
             # 真签到：调用 signin.py（全账号、幂等），不是 HubService.checkin 的只读状态。
             # 后台线程执行，避免签到脚本的长网络等待阻塞面板响应。
@@ -1304,7 +1550,11 @@ class GatewayHandler(LocalOnlyMixin, BaseHTTPRequestHandler):
         shash = session_hash(payload, self.headers.get("x-hub-session"))
         feature = request_features(payload)
         picked: tuple[str, str] | None = None
-        if forced_wb:
+        if model_name == "deepseek-intl":
+            # 国际版别名：原样透传给原生层（它按别名强制 realm='intl'），
+            # 不进能力池/sticky，避免被改写回国内模型或混选国内号。
+            picked = ("workbuddy", "deepseek-intl")
+        elif forced_wb:
             # 显式 workbuddy/ 前缀：直接绑定 WorkBuddy，跳过能力池与 sticky。
             picked = ("workbuddy", model_name)
         else:
@@ -1504,11 +1754,30 @@ class GatewayHandler(LocalOnlyMixin, BaseHTTPRequestHandler):
             if n < 0 or n > MAX_BODY_BYTES:
                 self._json({"error": {"message": "body too large", "type": "invalid_request"}}, 413)
                 return
+            # 大请求削峰告警：社区实测 58万-70万 token 连发会触发 11140 账号级风控。
+            # 不阻断请求（不影响使用），但留下告警供排查；建议拆分超大上下文。
+            if n > 2 * 1024 * 1024:
+                try:
+                    import core.workbuddy_native as _wn
+                    _wn.LOG_MANAGER.append(f"[large-request] Anthropic 请求体 {n} 字节，建议拆分上下文以降低 11140 风险")
+                except Exception:
+                    pass
             self._proxy_anthropic(path, self.rfile.read(n))
             return
         if path not in ("/v1/chat/completions", "/chat/completions"):
             self._json({"error": {"message": "not found", "type": "invalid_request"}}, 404)
             return
+        _cl = 0
+        try:
+            _cl = int(self.headers.get("content-length") or 0)
+        except ValueError:
+            pass
+        if _cl > 2 * 1024 * 1024:
+            try:
+                import core.workbuddy_native as _wn
+                _wn.LOG_MANAGER.append(f"[large-request] OpenAI 请求体 {_cl} 字节，建议拆分上下文以降低 11140 风险")
+            except Exception:
+                pass
         payload = self._read_body()
         if payload is None:
             return

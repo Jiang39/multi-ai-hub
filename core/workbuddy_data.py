@@ -25,6 +25,9 @@ RL_FILE = POOL_DIR / "ratelimit.json"
 ACCOUNTS_FILE = ROOT / "signin" / "accounts" / "accounts.json"
 SIGNIN_LOG = ROOT / "signin" / "signin.log"
 ENDPOINT = "https://copilot.tencent.com/billing/meter/get-user-resource-summary"
+# 国际版余额：路径相同但站点不同，且字段是字符串小数（axios UA）。
+INTL_ENDPOINT = "https://www.workbuddy.ai/billing/meter/get-user-resource-summary"
+INTL_AUTH_FILE = "workbuddy-desktop-ai.info"  # 国际版桌面客户端登录态文件名
 TIMEOUT = 15
 TZ_CN = timezone(timedelta(hours=8))
 
@@ -71,20 +74,49 @@ def load_accounts() -> list[dict]:
             "nickname": _plain(account.get("nickname")),
             "token": token,
             "source": path.name,
+            "realm": "cn",
         }
+    # 国际版客户端登录态不在 pool-*.info，单独纳入面板展示。
+    # 令牌是 $wbEncrypted 信封，借 workbuddy_native 的解密函数读取（仅内存，不落盘）。
+    try:
+        auth_dir = Path.home() / "AppData" / "Local" / "CodeBuddyExtension" / "Data" / "Public" / "auth"
+        intl_path = auth_dir / INTL_AUTH_FILE
+        if intl_path.exists():
+            data = json.loads(intl_path.read_text(encoding="utf-8-sig"))
+            auth = data.get("auth") or {}
+            acct = data.get("account") or {}
+            domain = str(auth.get("domain") or "")
+            uid = str(acct.get("uid") or "")
+            if domain == "www.workbuddy.ai" and uid:
+                from . import workbuddy_native as _wn
+                token = _wn._plain_token(auth.get("accessToken"))
+                if token and uid not in seen:
+                    seen[uid] = {
+                        "uid": uid,
+                        "uin": _plain(acct.get("uin")),
+                        "nickname": _plain(acct.get("nickname")) or "国际版免费号",
+                        "token": token,
+                        "source": INTL_AUTH_FILE,
+                        "realm": "intl",
+                    }
+    except Exception:
+        pass
     return list(seen.values())
 
 
 def fetch_credits(account: dict) -> dict:
     body = b"{}"
+    is_intl = account.get("realm") == "intl"
     req = urllib.request.Request(
-        ENDPOINT,
+        INTL_ENDPOINT if is_intl else ENDPOINT,
         data=body,
         method="POST",
         headers={
             "authorization": "Bearer " + account["token"],
             "x-user-id": account["uid"],
-            "user-agent": "WorkBuddy",
+            # 国际站余额接口按 axios 抓包口径；沿用国内 UA 会被 12403 拦。
+            "user-agent": "axios/1.16.1" if is_intl else "WorkBuddy",
+            "x-domain": "www.workbuddy.ai" if is_intl else "www.workbuddy.cn",
             "content-type": "application/json",
         },
     )
@@ -173,6 +205,7 @@ def collect() -> list[dict]:
                 "uid": account["uid"][:8],
                 "uidFull": account["uid"],
                 "source": account["source"],
+                "realm": account.get("realm", "cn"),
                 **info,
             }
         )
@@ -424,9 +457,11 @@ def signin_gains(exclude: set[str] | list[str] | None = None) -> dict:
         slot["checkin"] = max(slot["checkin"], checkin)
         gifts = sum(int(x) for x in re.findall(r"领旅行礼物\s*\+(\d+)", report))
         tasks = sum(int(x) for x in re.findall(r"\+credit(\d+)", report))
+        # 首只 Buddy：补建成功文案「领首只 Buddy：+300 积分 +8 能量」
+        first_buddy = sum(int(x) for x in re.findall(r"领首只 Buddy[：:]\s*\+(\d+)\s*积分", report))
         # 连登兑换：文案来自服务端 credit_granted，形如「连登兑换「进阶」（+50 积分）」
         redeem = sum(int(x) for x in re.findall(r"连登兑换.*?\+(\d+)\s*积分", report))
-        slot["extra"] += gifts + tasks + redeem
+        slot["extra"] += gifts + tasks + first_buddy + redeem
 
     if path.exists():
         try:
@@ -453,7 +488,14 @@ def signin_gains(exclude: set[str] | list[str] | None = None) -> dict:
                 if any(_is_excluded(k, excluded) for k in keys):
                     continue
                 slot = per.setdefault((day, name), {"checkin": 0, "extra": 0})
-                parse_report(str(payload.get("report") or ""), slot)
+                rep = str(payload.get("report") or "")
+                growth = str(payload.get("growth") or "")
+                parse_report(rep, slot)
+                # run_daily 会把 growth 报告追加进 report；只有 report 里没有
+                # 成长奖励文本时才回退解析 growth，否则同一笔奖励会双算。
+                if growth and not any(t in rep for t in
+                                      ("领旅行礼物", "领任务奖", "领首只 Buddy", "连登兑换")):
+                    parse_report(growth, slot)
                 continue
             for account in accounts:
                 if not isinstance(account, dict):
@@ -464,7 +506,12 @@ def signin_gains(exclude: set[str] | list[str] | None = None) -> dict:
                 if any(_is_excluded(k, excluded) for k in keys):
                     continue
                 slot = per.setdefault((day, name), {"checkin": 0, "extra": 0})
-                parse_report(str(account.get("report") or ""), slot)
+                rep = str(account.get("report") or "")
+                growth = str(account.get("growth") or "")
+                parse_report(rep, slot)
+                if growth and not any(t in rep for t in
+                                      ("领旅行礼物", "领任务奖", "领首只 Buddy", "连登兑换")):
+                    parse_report(growth, slot)
 
     for (day, _), vals in per.items():
         by_day[day] = by_day.get(day, Decimal(0)) + Decimal(vals["checkin"] + vals["extra"])
@@ -588,10 +635,20 @@ def _per_account_today_uncached(today: str) -> dict[str, dict[str, float]]:
                 checkin = max([int(x) for x in (claimed + today_plus)] or [0])
                 s = slot(name)
                 s["checkin"] = max(s["checkin"], Decimal(checkin))  # 签到分当日只取一次
-                gifts = sum(int(x) for x in re.findall(r"领旅行礼物\s*\+(\d+)", report))
-                tasks = sum(int(x) for x in re.findall(r"\+credit(\d+)", report))
-                redeem = sum(int(x) for x in re.findall(r"连登兑换.*?\+(\d+)\s*积分", report))
-                s["extra"] += Decimal(gifts + tasks + redeem)  # 礼物/任务按轮累加
+                # run_daily 会把 growth 报告追加进 report；仅当 report 未含成长
+                # 奖励文本时才把 growth 计入，否则同一笔 +credit/礼物会被双算。
+                growth = str(acct.get("growth") or "")
+                if growth and any(t in report for t in
+                                  ("领旅行礼物", "领任务奖", "领首只 Buddy", "连登兑换")):
+                    growth = ""
+                text = report + growth
+                gifts = sum(int(x) for x in re.findall(r"领旅行礼物\s*\+(\d+)", text))
+                tasks = sum(int(x) for x in re.findall(r"\+credit(\d+)", text))
+                first_buddy = sum(int(x) for x in re.findall(
+                    r"领首只 Buddy[：:]\s*\+(\d+)\s*积分", text))
+                redeem = sum(int(x) for x in re.findall(
+                    r"连登兑换.*?\+(\d+)\s*积分", text))
+                s["extra"] += Decimal(gifts + tasks + first_buddy + redeem)  # 礼物/任务按轮累加
 
     # --- 消耗：网关日志 credit= 按账号（label_of 已在函数顶部建立）---
     # ← 行自带 account=，直接从它解析（并发下不能靠「最近的 →」猜账号，
@@ -791,7 +848,7 @@ def model_usage() -> dict:
                 pass
         deepseek.append({
             "account": acct,
-            "name": names.get(acct, "") or acct,
+            "name": names.get(acct, "") or acct,  # deepseek 列表口径保持原样（按 uin）
             "req": s["req"],
             "ok": s["ok"],
             "credit": money(_credit_acc.get(f"acct|{acct}", Decimal(0))),
@@ -954,6 +1011,28 @@ def model_usage() -> dict:
         except Exception:
             pass
 
+    # 面板账号卡片上设的备注（data/aliases.json）优先于签到快照昵称，
+    # 让限流矩阵显示的名字和账号卡片一致。key 形如 workbuddy:<uid> 或纯 uid。
+    user_aliases: dict[str, str] = {}
+    try:
+        from .adapter import DATA_DIR as _DATA_DIR
+        _ap = _DATA_DIR / "aliases.json"
+        if _ap.exists():
+            _ad = json.loads(_ap.read_text(encoding="utf-8-sig"))
+            if isinstance(_ad, dict):
+                user_aliases = {str(k): str(v) for k, v in _ad.items()
+                                if isinstance(v, str) and v.strip()}
+    except Exception:
+        user_aliases = {}
+
+    def display_name(acct: str) -> str:
+        """账号展示名：用户备注 > 签到/池昵称 > 原始 account 值。"""
+        uid = acct_uid.get(acct, "")
+        for k in (f"workbuddy:{uid}" if uid else "", uid, acct):
+            if k and user_aliases.get(k):
+                return user_aliases[k]
+        return uin_names.get(acct, "") or acct
+
     # 账号级冷却同样会让该账号在这个模型上不可用：401 失效是账号级的，
     # 429 也可能只写了 accounts 段（chat_sync 与换号循环各有一条写路径）。
     # 面板若只读 models 段，这些账号会被错误显示成「正常」，与网关实际不符。
@@ -986,7 +1065,7 @@ def model_usage() -> dict:
                 active.append(("model", mod_until, str(lv.get("local") or "")))
             if acct_until / 1000 > now_ts:
                 active.append(("account", acct_until, str(av.get("local") or "")))
-            label = uin_names.get(acct, "")
+            label = display_name(acct)
             if active:
                 reason, _until, local = max(active, key=lambda x: x[1])
                 # ratelimit.json 的 local 字段已是 UTC+8 展示串，直接用，避免二次 +8h

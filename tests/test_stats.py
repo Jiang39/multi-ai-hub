@@ -44,6 +44,30 @@ class SigninGainsTests(unittest.TestCase):
         # 签到分 100（取一次）+ 礼物 15 + 任务 50 + 连登 50；今日+100 不重复加
         self.assertEqual(gains["today"], 215.0)
 
+    def test_first_buddy_and_growth_field_counted(self):
+        payload = {
+            "accounts": [{
+                "uid": "u2", "report": "成功领取 100 积分",
+                "growth": "领首只 Buddy：+300 积分 +8 能量；领旅行礼物 +7 积分",
+            }],
+        }
+        gains = self._run([(self._today_stamp(), payload)])
+        # 签到 100 + 首只 Buddy 300 + 礼物 7 = 407（growth 字段也要解析）
+        self.assertEqual(gains["today"], 407.0)
+
+    def test_single_account_growth_field_counted(self):
+        stamp = self._today_stamp()
+        text = "[%s] %s" % (stamp, json.dumps({
+            "uid_hint": "u3", "result": "GROWTH",
+            "report": "", "growth": "领首只 Buddy：+300 积分 +8 能量",
+        }, ensure_ascii=False))
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "signin.log"
+            p.write_text(text, encoding="utf-8")
+            with patch.object(wd, "SIGNIN_LOG", p):
+                gains = wd.signin_gains()
+        self.assertEqual(gains["today"], 300.0)
+
     def test_multi_account_already_not_double_counted(self):
         payload = {
             "result": "ALL",
@@ -326,6 +350,26 @@ class PerAccountTodayTests(unittest.TestCase):
                 got = wd.per_account_today()
         # 签到分只取一次 100，礼物 +10 累加，不应因 ALREADY 轮重复计 100
         self.assertEqual(got["A"]["gained"], 110.0)
+
+    def test_first_buddy_in_growth_field_counted(self):
+        import json as _json
+        from datetime import datetime as _dt, timedelta, timezone
+        tz = timezone(timedelta(hours=8))
+        stamp = _dt.now(tz).strftime("%Y-%m-%d %H:%M:%S")
+        lines = [f"[{stamp}] " + _json.dumps({"accounts": [
+            {"account": "B", "result": "GROWTH", "report": "",
+             "growth": "领首只 Buddy：+300 积分 +8 能量"}]})]
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "pool").mkdir()
+            (root / "signin.log").write_text("\n".join(lines), encoding="utf-8")
+            (root / "gateway.log").write_text("", encoding="utf-8")
+            with patch.object(wd, "SIGNIN_LOG", root / "signin.log"), \
+                 patch.object(wd, "POOL_DIR", root), \
+                 patch.object(wd, "POOL_FILES_DIR", root / "pool"), \
+                 patch.multiple(wd, ACCOUNTS_FILE=root / "none.json"):
+                got = wd.per_account_today()
+        self.assertEqual(got["B"]["gained"], 300.0)
 
     def test_spend_attributed_by_credit_and_nickname_mapping(self):
         import json as _json

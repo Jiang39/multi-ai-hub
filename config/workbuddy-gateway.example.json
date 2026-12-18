@@ -70,11 +70,19 @@
         "label": "混元 4 Flash 免费版",
         "tier": "fable",
         "oneM": true
+      },
+      {
+        "id": "deepseek-intl",
+        "real": "deepseek-v4.1-flash",
+        "label": "DeepSeek V4.1 Flash · 国际版免费",
+        "tier": "sonnet",
+        "oneM": true
       }
     ]
   },
   "upstream": {
     "baseUrl": "https://copilot.tencent.com",
+    "intlBaseUrl": "https://www.workbuddy.ai",
     "chatPath": "/v2/chat/completions",
     "refreshPath": "/v2/plugin/auth/token/refresh",
     "timeoutMs": 300000
@@ -87,6 +95,10 @@
     "extraFiles": []
   },
   "modelFallback": false,
+  "intlPreferredModels": [
+    "deepseek-v4.1-flash",
+    "hy4flash-free"
+  ],
   "keepAliveMs": 15000,
   "minMaxTokens": 8192,
   "reasoningEffort": "high",
@@ -95,6 +107,8 @@
   "stickyRouting": true,
   "balanceWeightedPick": true,
   "lowBalanceThreshold": 200,
+  "priorityAccounts": [],
+  "priorityBalanceFloor": 100,
   "retryOnRateLimit": true,
   "rateLimitCooldownMs": 60000,
   "rateLimitBackoffBaseMs": 1000,

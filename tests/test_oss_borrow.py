@@ -259,5 +259,109 @@ class BalanceStateTests(unittest.TestCase):
             self.assertIsNone(c.remain)
 
 
+class InternationalRoutingTests(unittest.TestCase):
+    """国际版别名只选国际号，国内号绝不打国际站。"""
+
+    def _cred(self, uid, domain):
+        return wn.Credential(uid=uid, uin="", nickname=uid[:8], access_token="t",
+                             refresh_token=None, expires_at=None, refresh_expires_at=None,
+                             domain=domain, enterprise_id=None)
+
+    def test_realm_derived_from_domain_and_alias_resolution(self):
+        cn = self._cred("cn-uid-00000000", "www.workbuddy.cn")
+        intl = self._cred("intl-uid-0000000", "www.workbuddy.ai")
+        self.assertEqual((cn.realm, intl.realm), ("cn", "intl"))
+        self.assertTrue(wn.is_intl_request("deepseek-intl"))
+        self.assertFalse(wn.is_intl_request("deepseek-v4.1-flash"))
+        cfg = wn._load_cfg()
+        self.assertEqual(wn.resolve_model("deepseek-intl", cfg), "deepseek-v4.1-flash")
+        self.assertEqual(wn._upstream_base(cfg, intl), "https://www.workbuddy.ai")
+        self.assertEqual(wn._upstream_base(cfg, cn), cfg["upstream"]["baseUrl"].rstrip("/"))
+
+    def test_pick_realm_isolation(self):
+        cn = self._cred("cn-uid-00000000", "www.workbuddy.cn")
+        intl = self._cred("intl-uid-0000000", "www.workbuddy.ai")
+        pool = wn.AccountPool()  # 真实 pick 实现，避免 MagicMock 把被测逻辑也替掉
+        pool.credentials = [cn, intl]
+        with mock.patch.object(pool, "_scan"), \
+             mock.patch.object(wn, "_load_cfg", return_value={"balanceWeightedPick": False}):
+            self.assertEqual(pool.pick(realm="intl").uid, intl.uid)
+            self.assertEqual(pool.pick(realm="cn").uid, cn.uid)
+            # 不传 realm 保持旧行为（全池候选），兼容现有调用方
+            self.assertIn(pool.pick().uid, (cn.uid, intl.uid))
+
+
+class CredentialImportTests(unittest.TestCase):
+    """粘贴 JSON 导入：解析/归一化正确，且不触碰真实文件。"""
+
+    def test_import_normalizes_snake_case_and_seconds(self):
+        from core import credential_import as ci
+        captured = []
+        def fake_install(result, label="", domain=""):
+            captured.append((result, label, domain))
+            return {"uid": result["uid"], "short": result["uid"][:8], "name": label}
+        raw = [{
+            "uid": "u-12345678", "access_token": "tok", "refresh_token": "rtok",
+            "expires_at": 1799833159, "nickname": "新号A", "domain": "www.codebuddy.cn",
+        }]
+        with mock.patch.object(ci.device_pool, "install", side_effect=fake_install):
+            out = ci.import_accounts(raw)
+        self.assertTrue(out["ok"])
+        self.assertEqual(len(captured), 1)
+        result, label, domain = captured[0]
+        self.assertEqual(result["uid"], "u-12345678")
+        self.assertEqual(result["accessToken"], "tok")
+        self.assertEqual(result["refreshToken"], "rtok")
+        self.assertGreater(result["expiresIn"], 0)
+        self.assertEqual(label, "新号A")
+        self.assertEqual(domain, "www.codebuddy.cn")
+
+    def test_import_nested_account_auth_shape(self):
+        """手机号/网页登录导出的 {account:{}, auth:{}} 嵌套凭据能展平导入。"""
+        from core import credential_import as ci
+        captured = []
+        def fake_install(result, label="", domain=""):
+            captured.append((result, label, domain))
+            return {"uid": result["uid"], "short": result["uid"][:8], "name": label}
+        raw = {
+            "account": {"uid": "ce369102-f155", "nickname": "+85260787076"},
+            "auth": {"accessToken": "tok", "refreshToken": "rtok",
+                     "expiresAt": 1799843194173, "refreshExpiresAt": 1800015993173,
+                     "domain": "www.workbuddy.cn"},
+            "_credits": {"value": 500},
+        }
+        with mock.patch.object(ci.device_pool, "install", side_effect=fake_install):
+            out = ci.import_accounts(raw)
+        self.assertTrue(out["ok"])
+        self.assertEqual(len(captured), 1)
+        result, label, domain = captured[0]
+        self.assertEqual(result["uid"], "ce369102-f155")
+        self.assertEqual(result["accessToken"], "tok")
+        self.assertEqual(result["refreshToken"], "rtok")
+        self.assertEqual(domain, "www.workbuddy.cn")
+        self.assertEqual(label, "+85260787076")
+        self.assertGreater(result["expiresIn"], 0)
+
+    def test_import_rejects_missing_token_without_install(self):
+        from core import credential_import as ci
+        with mock.patch.object(ci.device_pool, "install") as inst:
+            out = ci.import_accounts([{"uid": "u-1", "nickname": "x"}])
+        self.assertFalse(out["ok"])
+        inst.assert_not_called()
+        self.assertTrue(out["errors"])
+
+    def test_import_wrapped_accounts_shape(self):
+        from core import credential_import as ci
+        captured = []
+        with mock.patch.object(ci.device_pool, "install",
+                               side_effect=lambda r, label="", domain="": captured.append(r) or {"uid": r["uid"]}):
+            out = ci.import_accounts({"accounts": [
+                {"uid": "u-a", "accessToken": "t1"},
+                {"uid": "u-b", "access_token": "t2"},
+            ]})
+        self.assertTrue(out["ok"])
+        self.assertEqual([c["uid"] for c in captured], ["u-a", "u-b"])
+
+
 if __name__ == "__main__":
     unittest.main()

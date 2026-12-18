@@ -19,6 +19,12 @@ def _cred(uid: str) -> wn.Credential:
 
 
 class AuthFailOverTests(unittest.TestCase):
+    def setUp(self):
+        # 11140 命中会写 pausedAccounts 配置；测试里 mock 掉，避免改动真实配置。
+        self._pause_patch = mock.patch.object(wn, "pause_account_on_restriction", return_value=True)
+        self._pause_mock = self._pause_patch.start()
+        self.addCleanup(self._pause_patch.stop)
+
     def test_401_switches_to_healthy_account(self):
         bad, good = _cred("bad"), _cred("good")
         cfg = {"stickyRouting": False, "modelFallback": False,
@@ -212,11 +218,10 @@ class AuthFailOverTests(unittest.TestCase):
         # 429 只能进模型级，不能进账号级
         pool.mark_limited.assert_not_called()
 
-    def test_403_restricted_switches_account_and_cools_down(self):
-        """账号级风控 403/11140 必须换号，并把被限制账号打上冷却。
+    def test_403_restricted_pauses_account_and_fails_over(self):
+        """账号级风控 403/11140：暂停该号（持久化）+ 本次换其他号成功。
 
-        回归：此前 403 不在重试白名单里，日志出现「失败 HTTP 403，放弃」，
-        即使还有健康账号也不再尝试。
+        用户无感：坏号退出选号，请求继续由健康账号完成。
         """
         bad, good = _cred("bad"), _cred("good")
         cfg = {"stickyRouting": False, "modelFallback": False,
@@ -234,7 +239,7 @@ class AuthFailOverTests(unittest.TestCase):
 
         pool = mock.MagicMock()
         pool.credentials = [bad, good]
-        pool.pick.side_effect = lambda preferred, key, model=None: bad if len(seen) == 0 else good
+        pool.pick.side_effect = lambda preferred, key, model=None: bad if "bad" not in seen else good
         pool.token_for.side_effect = lambda c: c.access_token
         pool.label.side_effect = lambda c: c.nickname
 
@@ -252,11 +257,11 @@ class AuthFailOverTests(unittest.TestCase):
              mock.patch.object(wn.MODEL_COOLDOWNS, "mark"):
             status, _, _, meta = wn.handle_messages(req)
 
-        self.assertEqual(status, 200)
+        self.assertEqual(status, 200)  # 换到 good 成功
         self.assertEqual(meta["account"], "good")
-        self.assertEqual(seen, ["bad", "good"])
+        self.assertEqual(seen, ["bad", "good"])  # 命中坏号后换了号
+        self._pause_mock.assert_called_with("bad", cfg)  # 坏号被暂停
         pool.mark_limited.assert_called()
-        self.assertIn(("bad",), [c.args for c in pool.mark_limited.call_args_list])
 
     def test_403_after_429_cools_the_real_403_account(self):
         """429 换号后收到 403：必须冷却真正返回 403 的账号，不是最初 429 的号。"""
@@ -302,12 +307,12 @@ class AuthFailOverTests(unittest.TestCase):
              mock.patch.object(wn.MODEL_COOLDOWNS, "mark"):
             status, _, _, meta = wn.handle_messages(req)
 
-        self.assertEqual(status, 200)
+        self.assertEqual(status, 200)  # 命中 11140 暂停 b 后，换到 c 成功
         self.assertEqual(meta["account"], "c")
-        self.assertEqual(seen, ["a", "b", "c"], "必须依次经历 a(429)→b(403)→c(200)")
+        self.assertEqual(seen, ["a", "b", "c"], "必须依次 a(429)→b(403受限)→c(200)")
+        self._pause_mock.assert_any_call("b", cfg)  # 真正返回 403/11140 的 b 被暂停
         cooled = {call.args[0] for call in pool.mark_limited.call_args_list}
-        self.assertIn("b", cooled, "真正返回 403 的账号 b 必须被冷却")
-        # a 只是 429（模型级），不应被误标账号级冷却
+        self.assertIn("b", cooled, "真正返回 403/11140 的账号 b 必须被冷却")
         self.assertEqual(seen.count("a"), 1, "不能因为 403 分支重置而重试回 429 的账号 a")
 
     def test_401_failover_to_403_cools_the_403_account(self):
@@ -354,12 +359,13 @@ class AuthFailOverTests(unittest.TestCase):
              mock.patch.object(wn.MODEL_COOLDOWNS, "mark"):
             status, _, _, meta = wn.handle_messages(req)
 
-        self.assertEqual(status, 200)
+        self.assertEqual(status, 200)  # 命中 11140 暂停 b 后，换到 c 成功
         self.assertEqual(meta["account"], "c")
-        self.assertEqual(seen, ["a", "b", "c"], "必须依次 a(401)→b(403)→c(200)")
+        self.assertEqual(seen, ["a", "b", "c"], "必须依次 a(401)→b(403受限)→c(200)")
+        self._pause_mock.assert_any_call("b", cfg)  # 真正返回 403/11140 的 b 被暂停
         cooled = {call.args[0] for call in pool.mark_limited.call_args_list}
         self.assertIn("a", cooled, "401 账号 a 应被冷却")
-        self.assertIn("b", cooled, "真正返回 403 的账号 b 必须被冷却")
+        self.assertIn("b", cooled, "真正返回 403/11140 的账号 b 必须被冷却")
 
 
 if __name__ == "__main__":

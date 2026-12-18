@@ -53,6 +53,7 @@ import math
 import ntpath
 import os
 import plistlib
+import random
 import re
 import ssl
 import subprocess
@@ -1940,8 +1941,140 @@ def _already_report(status, via=None):
     }
 
 
+# 首只 Buddy 领取（国内活动）：判据是 /buddy/visible 的 has_buddy，而不只是
+# first_buddy 任务的 accept_status——任务可显示已领但服务端实例丢失。
+# 两个活跃开源项目（linguo/workbuddy2api-panel、L0NE-6/WorkBuddy-Daily）实测链路：
+#   上报一次 chat_request_send（满足"至少一次会话"前置）→ /buddy/agreement {"agree":true} → /buddy/first {}
+# 上报事件走 codebuddy.cn 域，成长接口走 endpoint（copilot.tencent.com）。
+REPORT_BASE = "https://www.codebuddy.cn"
+
+
+def _first_buddy_event(uid, nickname):
+    """领取首只 Buddy 前必须上报的对话事件（userId 不能缺）。
+
+    服务端判据是 first_buddy 任务 completed，而完成条件是"至少一次会话"；
+    上报 chat_request_send 是最小代价的合规事件（linguo/probe_active.py 实测）。
+    """
+    now = int(time.time() * 1000)
+    cid = "wb-first-buddy-%s" % now
+    return {
+        "eventCode": "chat_request_send",
+        "timestamp": now,
+        "reportDelay": 0,
+        "mode": "craft",
+        "conversationId": cid,
+        "requestId": cid,
+        "inputLength": 12,
+        "requestModelId": "deepseek-v4-flash",
+        "requestModelName": "DeepSeek V4 Flash",
+        "isPlan": False,
+        "isAutoExecuteTerminal": False,
+        "isAutoModify": False,
+        "codebaseEnable": False,
+        "maxToken": 0,
+        "maxSteps": 0,
+        "temperature": 0,
+        "maxRetries": 0,
+        "mentionContexts": [],
+        "knowledgeId": [],
+        "knowledgeName": [],
+        "codebaseId": "",
+        "mentionContextCount": 0,
+        "command": "",
+        "expertId": "",
+        "recommendId": "",
+        "skillId": "",
+        "skillCount": 0,
+        "totalCount": 0,
+        "fileUri": "",
+        "presentAt": now,
+        "traceId": "",
+        "rootRequestId": cid,
+        "parentConversationId": cid,
+        "agentName": "default",
+        "agentType": "conversation",
+        "userId": uid,
+        "userNickname": nickname or "",
+    }
+
+
+def ensure_first_buddy(headers, endpoint):
+    """确保账号存在 Buddy 实例；无 Buddy 时走官方链路领首只。
+
+    这是打破"没 Buddy → 领不到带能量的任务 → 开不了 Buddy 盲盒"死锁的关键一步。
+    只读查询失败时放弃，不盲目写；写操作沿用"不重试"约定（避免超时后重复领取）。
+    返回 dict(gained, msg, ok, failed, hard)，由调用方并入成长中心统计。
+    """
+    result = {"gained": 0, "msg": "", "ok": False, "failed": False, "hard": False}
+    uid = str(headers.get("X-User-Id") or "")
+    # 国际版没有同一套成长活动，且上报域不同；只处理国内账号。
+    if not uid or "workbuddy.ai" in (endpoint + " " + str(headers.get("X-Domain") or "")):
+        return result
+    if _budget_left() <= 0:
+        result["msg"] = "时间预算耗尽，首只 Buddy 跳过"
+        return result
+
+    # 1) 只读判据：服务端是否已有 Buddy 实例
+    vcode, vbody = get(endpoint + "/v2/activity/growth/buddy/visible", headers)
+    if vcode in (401, 403):
+        return result  # 认证交给主流程处理，这里不抢判
+    if 200 <= vcode < 300 and dig(vbody, "has_buddy") is not None:
+        if bool(dig(vbody, "has_buddy")):
+            return result  # 已有 Buddy，无需补建
+    else:
+        # 查询失败/字段缺失：状态未知，不能对未知状态执行写操作（可能覆盖实例）。
+        result.update(msg="查 Buddy 实例失败：%s" % _http_label(vcode),
+                      failed=True, hard=_is_hard_failure(vcode))
+        return result
+
+    def _post_growth(path, payload):
+        # 兼容两种服务端版本：优先带 /v2（与 visible 一致），404 退回旧路径。
+        code, body = 404, {}
+        for url in (endpoint + "/v2/activity/growth" + path,
+                    endpoint + "/activity/growth" + path):
+            code, body = post(url, headers, payload)
+            if code != 404:
+                return code, body
+        return code, body
+
+    try:
+        # 2) 上报行为事件：服务端据此放行 agreement/first
+        ev_headers = dict(headers)
+        ev_headers["Origin"] = "https://www.codebuddy.cn"
+        ev_headers["Referer"] = "https://www.codebuddy.cn/"
+        post(REPORT_BASE + "/v2/report", ev_headers, [_first_buddy_event(uid, "")])
+        time.sleep(1)
+        # 3) 同意协议
+        acode, abody = _post_growth("/buddy/agreement", {"agree": True})
+        if acode in (401, 403):
+            return result
+        if not _api_success(acode, abody):
+            result.update(msg="首只 Buddy 同意失败：%s" % (
+                dig(abody, "msg") or _http_label(acode)), failed=True,
+                hard=_is_hard_failure(acode))
+            return result
+        time.sleep(1)
+        # 4) 领取首只 Buddy
+        fcode, fbody = _post_growth("/buddy/first", {})
+        if fcode in (401, 403):
+            return result
+        if _api_success(fcode, fbody):
+            credit = as_int(dig(fbody, "credit"))
+            energy = as_int(dig(fbody, "energy"))
+            result.update(gained=credit, ok=True,
+                          msg="领首只 Buddy：+%s 积分 +%s 能量" % (credit, energy))
+        else:
+            result.update(msg="首只 Buddy 领取失败：%s" % (
+                dig(fbody, "msg") or _http_label(fcode)), failed=True,
+                hard=_is_hard_failure(fcode))
+    except Exception as e:
+        result.update(msg="首只 Buddy 异常（%s: %s）" % (type(e).__name__, e),
+                      failed=True, hard=True)
+    return result
+
+
 def run_growth(headers, endpoint):
-    """成长中心自动化：领旅行礼物→领任务→补登→连登兑换→开盲盒→能量开 Buddy→派出→汇报。
+    """成长中心自动化：补 Buddy→领旅行礼物→领任务→补登→连登兑换→开盲盒→能量开 Buddy→派出→汇报。
 
     各子步骤单独 try，一段失败不影响其余领取；认证或权限拒绝时结束本轮。
     """
@@ -1988,6 +2121,18 @@ def run_growth(headers, endpoint):
             failures += 1
             hard_failures += 1
         return True
+
+    # --- 0. 首只 Buddy：无实例时补建，放行后续 all 个 first_buddy 前置任务 ---
+    first = ensure_first_buddy(headers, endpoint)
+    if first["msg"]:
+        parts.append(first["msg"])
+    if first["gained"]:
+        credits_gained += first["gained"]
+        successes += 1
+    if first["failed"]:
+        failures += 1
+        if first["hard"]:
+            hard_failures += 1
 
     # --- 1. Buddy 旅行：先领已有礼物，派出放到能量开 Buddy 之后 ---
     # 开 Buddy 会覆盖旅行记录；只有明确 idle 才能开，状态未知也不能放行。
@@ -2866,6 +3011,15 @@ def _run_rotation(action, contexts, warnings):
     credits = 0
     total_state = _budget_snapshot()
     for index, (label, path, entry) in enumerate(contexts):
+        # 账号之间加随机抖动，避免 24 个号在固定节奏下被批量扫过（11140 风控）。
+        # 首个账号不抖（任务启动已有 WB_SIGNIN_JITTER_S），后续账号每位 10-60s。
+        if index > 0:
+            try:
+                gap = float(os.environ.get("WORKBUDDY_ACCOUNT_GAP_S", "10"))
+                if gap > 0:
+                    time.sleep(gap + random.uniform(0, 50))
+            except Exception:
+                pass
         remaining = _budget_left()
         if remaining < ACCOUNT_MIN_SLICE:
             for rest_label, _, _ in contexts[index:]:

@@ -61,10 +61,15 @@ class WorkBuddyAdapter(PlatformAdapter):
             return []
         out = []
         for r in rows:
+            realm = r.get("realm") or "cn"
+            label = str(r.get("name") or r.get("uin"))
+            if realm == "intl":
+                label = f"[国际] {label}"  # 国际版免费号，面板上一眼可辨
             out.append(Account(
                 platform=self.platform, uid=str(r.get("uidFull") or r.get("uid") or r.get("uin")),
-                label=str(r.get("name") or r.get("uin")), uin=str(r.get("uin") or ""),
-                source=str(r.get("source") or ""), raw={"ok": r.get("ok")},
+                label=label, uin=str(r.get("uin") or ""),
+                source=str(r.get("source") or ""),
+                raw={"ok": r.get("ok"), "realm": realm},
             ))
         return out
 
@@ -132,11 +137,12 @@ class WorkBuddyAdapter(PlatformAdapter):
         """鉴权探测单个账号。令牌只在此函数内读取，不进入 Account/返回值。"""
         try:
             from core import health_probe as hp
-            token = next((a.get("token") for a in _wb_module().load_accounts()
-                          if str(a.get("uid")) == str(uid)), None)
-            if not token:
+            acct = next((a for a in _wb_module().load_accounts()
+                         if str(a.get("uid")) == str(uid)), None)
+            if not acct or not acct.get("token"):
                 return {"state": "unknown", "detail": "池中无此账号令牌"}
-            return hp.probe_account(str(uid), token)
+            return hp.probe_account(str(uid), acct["token"],
+                                    intl=acct.get("realm") == "intl")
         except Exception as e:
             return {"state": "unknown", "detail": str(e)[:120]}
 

@@ -22,8 +22,12 @@ REGISTRY = SIGNIN_DIR / "accounts" / "accounts.json"
 HEALTH_FILE = DATA_DIR / "health-probe.json"
 
 
-def install(result: dict[str, Any], label: str = "") -> dict[str, Any]:
-    """落池 + 快照 + 清理吊销状态 + 热加载。返回简要报告。"""
+def install(result: dict[str, Any], label: str = "", domain: str = "") -> dict[str, Any]:
+    """落池 + 快照 + 清理吊销状态 + 热加载。返回简要报告。
+
+    domain 非空时用它（导入的凭据可能来自 codebuddy.cn / workbuddy.ai），
+    否则沿用设备授权默认的 www.workbuddy.cn。
+    """
     uid = str(result.get("uid") or "")
     if not uid or not result.get("accessToken"):
         return {"error": "令牌响应缺少 uid 或 accessToken"}
@@ -65,7 +69,7 @@ def install(result: dict[str, Any], label: str = "") -> dict[str, Any]:
             "refreshToken": result.get("refreshToken") or "",
             "expiresAt": expires,
             "refreshExpiresAt": refresh_expires,
-            "domain": "www.workbuddy.cn",
+            "domain": domain or "www.workbuddy.cn",
         },
     }
     write_json(pool_file, payload, backup=True)
