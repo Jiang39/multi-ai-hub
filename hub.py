@@ -588,13 +588,13 @@ PAGE = r"""<!DOCTYPE html>
     :root { color-scheme: light;
     --bg:#f5f7fb; --bg2:#eef2f8; --card:#ffffff; --card-solid:#ffffff;
     --border:#e3e8f0; --border-strong:#cbd5e1;
-    --text:#334155; --heading:#1e293b; --muted:#64748b; --subtle:#94a3b8;
+    --text:#1e293b; --heading:#0f172a; --muted:#475569; --subtle:#64748b;
     --brand:#4f46e5; --brand2:#0891b2; --ok:#059669; --warn:#d97706; --hot:#dc2626;
     --shadow:0 6px 20px rgba(15,23,42,.07); --glow:0 0 0 2px rgba(79,70,229,.15); }
 * { box-sizing: border-box; }
   body { margin:0; padding:28px 32px 48px;
     font-family:"Inter","Segoe UI","Microsoft YaHei",sans-serif;
-    background:var(--bg); color:var(--text); -webkit-font-smoothing:antialiased; }
+    background:var(--bg); color:var(--text); }
   .app { max-width:1500px; margin:0 auto; }
   header { display:flex; align-items:center; gap:12px; margin-bottom:22px; flex-wrap:wrap;
            padding-bottom:18px; border-bottom:1px solid var(--border); }
@@ -611,21 +611,33 @@ PAGE = r"""<!DOCTYPE html>
   .kpi { background:var(--bg2);
          border:1px solid var(--border); border-radius:9px; padding:7px 12px;
          display:flex; align-items:baseline; gap:7px; white-space:nowrap; }
-  .kpi-label { font-size:11px; color:var(--muted); letter-spacing:.3px; }
-  .kpi-value { font-size:15px; font-weight:700; letter-spacing:-.3px;
+  .kpi-label { font-size:13px; color:var(--muted); letter-spacing:.3px; }
+  .kpi-value { font-size:17px; font-weight:700; letter-spacing:-.3px;
                font-variant-numeric:tabular-nums; color:#1e293b; }
-  .accounts { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:10px; padding:12px 14px 14px; }
+  .accounts { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:10px; padding:12px 14px 14px; }
   .acct { background:var(--card-solid,#fff); border:1px solid var(--border); border-radius:11px;
           padding:10px 12px; min-width:0; }
+  .acct.priority-card { border-left:3px solid var(--brand); }
   .acct.paused-row { opacity:.6; }
+  /* 状态筛选标签 + toast 提示 */
+  .filters { display:flex; gap:6px; flex-wrap:wrap; margin-left:auto; }
+  .filter-btn { cursor:pointer; font-size:11px; line-height:1; padding:5px 10px;
+                border:1px solid var(--border-strong); border-radius:7px; background:#fff; color:var(--muted); }
+  .filter-btn:hover { border-color:var(--brand); color:var(--brand); }
+  .filter-btn.on { background:var(--brand); border-color:var(--brand); color:#fff; }
+  #toast { position:fixed; bottom:24px; left:50%; transform:translateX(-50%);
+           background:#1e293b; color:#fff; padding:10px 18px; border-radius:9px; font-size:13px;
+           box-shadow:0 8px 30px rgba(0,0,0,.25); z-index:200; opacity:0; pointer-events:none;
+           transition:opacity .2s; }
+  #toast.show { opacity:1; }
   .acct-head { display:flex; align-items:center; gap:6px; flex-wrap:nowrap; }
-  .acct-name { font-size:12px; font-weight:700; color:var(--heading,#1f2937);
+  .acct-name { font-size:14px; font-weight:700; color:var(--heading,#1f2937);
                overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-  .acct-uin { font-size:10px; color:var(--subtle); font-variant-numeric:tabular-nums;
+  .acct-uin { font-size:12px; color:var(--subtle); font-variant-numeric:tabular-nums;
               overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
   .edit { cursor:pointer; color:var(--subtle); font-size:12px; line-height:1; padding:2px 4px; border-radius:5px; margin-left:auto; }
   .edit:hover { color:var(--brand); background:rgba(79,70,229,.10); }
-  .pause-btn { cursor:pointer; font-size:10px; line-height:1; padding:3px 6px;
+  .pause-btn { cursor:pointer; font-size:11px; line-height:1; padding:3px 6px;
                border:1px solid var(--border-strong); border-radius:6px; background:rgba(148,163,184,.08); color:var(--muted);
                white-space:nowrap; flex-shrink:0; }
   .pause-btn:hover { color:var(--hot); border-color:var(--hot); }
@@ -636,18 +648,18 @@ PAGE = r"""<!DOCTYPE html>
   .acct-refresh:hover { background:var(--brand); color:#fff; }
   .acct-refresh:disabled { opacity:.5; cursor:default; }
   .acct-mid { display:flex; align-items:baseline; justify-content:space-between; gap:6px; margin-top:7px; }
-  .acct-value { font-size:17px; font-weight:700; font-variant-numeric:tabular-nums; color:#1e293b; }
+  .acct-value { font-size:19px; font-weight:700; font-variant-numeric:tabular-nums; color:#1e293b; }
   .acct-value small { font-size:10px; color:var(--muted); font-weight:400; }
-  .acct-flow { font-size:11px; white-space:nowrap; font-variant-numeric:tabular-nums; }
-  .acct-flow b { font-size:11px; }
+  .acct-flow { font-size:12px; white-space:nowrap; font-variant-numeric:tabular-nums; }
+  .acct-flow b { font-size:12px; }
   .usage-card { background:var(--bg2);
                 border:1px solid var(--border); border-radius:9px; padding:7px 12px;
                 display:flex; align-items:baseline; gap:7px; white-space:nowrap; }
-  .usage-label { font-size:11px; color:var(--muted); letter-spacing:.3px; }
-  .usage-value { font-size:15px; font-weight:700; letter-spacing:-.3px;
+  .usage-label { font-size:13px; color:var(--muted); letter-spacing:.3px; }
+  .usage-value { font-size:17px; font-weight:700; letter-spacing:-.3px;
                  font-variant-numeric:tabular-nums; color:#1e293b; }
   /* 账号卡片里的限流模型小字，过长省略但 hover 可看全名 */
-  .acct-limited { font-size:10px; color:var(--hot); margin-top:6px;
+  .acct-limited { font-size:12px; color:var(--hot); margin-top:6px;
                   overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
   .panel { background:var(--card); border:1px solid var(--border); border-radius:16px; overflow:hidden;
            box-shadow:var(--shadow); backdrop-filter:blur(14px); }
@@ -655,7 +667,7 @@ PAGE = r"""<!DOCTYPE html>
                 align-items:center; gap:10px; flex-wrap:wrap;
                 background:var(--th-bg); }
   .panel-title { font-size:14px; font-weight:700; color:var(--heading,#1f2937); letter-spacing:.2px; }
-  .panel-note { font-size:11px; color:var(--subtle); }
+  .panel-note { font-size:12px; color:var(--subtle); }
   .table-wrap { overflow-x:auto; }
   table { width:100%; border-collapse:collapse; font-size:12px; }
   th { text-align:left; font-weight:600; color:var(--muted); background:rgba(148,163,184,.06); padding:10px 14px;
@@ -691,8 +703,8 @@ PAGE = r"""<!DOCTYPE html>
                   color:#fff; cursor:pointer; font-size:13px; font-weight:600; }
   .modal button:hover { filter:brightness(1.1); }
   .modal button:disabled { opacity:.5; cursor:default; }
-  @media (max-width:1280px){ .accounts{grid-template-columns:repeat(3,minmax(0,1fr))} }
-  @media (max-width:1000px){ .accounts{grid-template-columns:repeat(2,minmax(0,1fr))} }
+  @media (min-width:1700px){ .accounts{grid-template-columns:repeat(4,minmax(0,1fr))} }
+  @media (max-width:1100px){ .accounts{grid-template-columns:repeat(2,minmax(0,1fr))} }
   @media (max-width:640px){ .accounts{grid-template-columns:1fr} .summary-row{gap:6px} }
 
 </style>
@@ -736,10 +748,20 @@ PAGE = r"""<!DOCTYPE html>
     <div class="usage" id="usage"></div>
   </div>
 </div>
+<div id="toast"></div>
 <div class="layout">
   <div class="col">
     <div class="panel">
-      <div class="panel-head"><span class="panel-title">账号列表</span><span class="panel-note" id="accounts-meta"></span></div>
+      <div class="panel-head">
+        <span class="panel-title">账号列表</span>
+        <span class="panel-note" id="accounts-meta"></span>
+        <span class="filters" id="filters">
+          <button class="filter-btn on" data-filter="all" onclick="setFilter('all')">全部</button>
+          <button class="filter-btn" data-filter="usable" onclick="setFilter('usable')">可用</button>
+          <button class="filter-btn" data-filter="limited" onclick="setFilter('limited')">限流</button>
+          <button class="filter-btn" data-filter="paused" onclick="setFilter('paused')">暂停</button>
+        </span>
+      </div>
       <div class="accounts" id="accounts"><div class="dim">加载中…</div></div>
     </div>
   </div>
@@ -770,6 +792,7 @@ async function togglePause(uid, paused) {
       body: JSON.stringify({uid, paused})})).json();
     if (!r.ok) throw new Error(r.error || '保存失败');
     await load();
+    toast(paused ? '已暂停反代' : '已恢复反代');
   } catch(e) { alert('暂停反代设置失败: '+e); }
 }
 async function togglePriority(uid, priority) {
@@ -778,6 +801,7 @@ async function togglePriority(uid, priority) {
       body: JSON.stringify({uid, priority})})).json();
     if (!r.ok) throw new Error(r.error || '保存失败');
     await load();
+    toast(priority ? '已设为优先账号' : '已取消优先');
   } catch(e) { alert('优先使用设置失败: '+e); }
 }
 async function refreshAccount(uid, btn) {
@@ -804,6 +828,28 @@ async function refreshAccount(uid, btn) {
   }
 }
 let CACHE = {};
+let FILTER = 'all';
+let toastTimer = null;
+function toast(msg) {
+  const el = document.getElementById('toast');
+  if (!el) return;
+  el.textContent = msg; el.classList.add('show');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.classList.remove('show'), 2200);
+}
+function setFilter(f) {
+  FILTER = f;
+  document.querySelectorAll('.filter-btn').forEach(b => b.classList.toggle('on', b.dataset.filter === f));
+  if (CACHE.overview) renderCredits(CACHE.overview);
+}
+// 账号在当前筛选下是否显示。usable=未暂停且无限流；limited=有模型限流；paused=已暂停。
+function matchFilter(r) {
+  if (FILTER === 'all') return true;
+  if (FILTER === 'paused') return !!r.paused;
+  if (FILTER === 'limited') return !r.paused && limitedModelsOf(r).length > 0;
+  if (FILTER === 'usable') return !r.paused && r.ok && limitedModelsOf(r).length === 0;
+  return true;
+}
 function sortAccounts(rows) {
   // 顺序：未暂停优先 → 优先号排最前 → 余额从高到低
   return [...(rows || [])].sort((a,b) => {
@@ -814,27 +860,31 @@ function sortAccounts(rows) {
     return br - ar;
   });
 }
-// 从 /api/models 的限流矩阵映射出「账号 -> 限流模型名列表」。
+// 从 /api/models 的限流矩阵映射出「账号 -> [{model, recovery, whole}]」。
 // account 字段可能是 uin，也可能是 uid 前 8 位（设备/新授权号没有 uin），两种都匹配。
 function limitedModelsOf(r) {
   const uin = String(r.uin ?? '');
   const uid8 = String(r.uid ?? '').slice(0, 8);
   if (!uin && !uid8) return [];
-  const models = [];
+  const out = [];
   for (const s of (CACHE.models || [])) {
-    if ((s.cells || []).some(c => {
-      if (c.state !== 'limited') return false;
+    for (const c of (s.cells || [])) {
+      if (c.state !== 'limited') continue;
       const a = String(c.account ?? '');
-      return (uin && a === uin) || (uid8 && a.slice(0, 8) === uid8);
-    })) {
-      models.push(s.model);
+      if (!((uin && a === uin) || (uid8 && a.slice(0, 8) === uid8))) continue;
+      out.push({model: s.model, recovery: c.recovery || '', whole: c.reason === 'account'});
     }
   }
-  return models;
+  return out;
 }
 function renderAccountRows(rows, meta) {
-  const sorted = sortAccounts(rows);
-  document.getElementById('accounts').innerHTML = sorted.map(r => {
+  const shown = sortAccounts(rows.filter(matchFilter));
+  if (!shown.length) {
+    document.getElementById('accounts').innerHTML = '<div class="empty">当前筛选下没有账号</div>';
+    if (meta !== undefined) document.getElementById('accounts-meta').textContent = '0 个账号（已筛选）';
+    return;
+  }
+  document.getElementById('accounts').innerHTML = shown.map(r => {
     const key = r.key || r.platform + ':' + r.uid;
     const pauseBtn = `<button class="pause-btn" title="${r.paused?'恢复反代':'暂停反代（积分不计入总剩余）'}" onclick="togglePause('${r.uid}', ${r.paused?'false':'true'})">${r.paused?'▶ 恢复':'⏸ 暂停'}</button>`;
     const prioBtn = `<button class="pause-btn priority-btn ${r.priority?'on':''}" title="优先使用：打开后优先消耗该账号额度，低于阈值时自动换其他账号" onclick="togglePriority('${r.uid}', ${r.priority?'false':'true'})">${r.priority?'★ 优先':'☆ 优先'}</button>`;
@@ -842,10 +892,12 @@ function renderAccountRows(rows, meta) {
     const refreshBtn = `<button class="acct-refresh" title="只刷新这个账号的余额" onclick="refreshAccount('${r.uid}', this)">⟳</button>`;
     const toolbar = `<span class="edit" title="备注名" onclick="editAlias('${key}', '${(r.label||'').replace(/'/g,"")}')">✎</span>${refreshBtn}${prioBtn}${pauseBtn}`;
     const limited = limitedModelsOf(r);
+    const limitedText = limited.map(x => x.model + (x.recovery ? ' · ' + x.recovery : '') + (x.whole ? '（整号停用）' : '')).join(', ');
     const limitedLine = limited.length
-      ? `<div class="acct-limited" title="限流：${limited.join(', ')}">限流：${limited.join(', ')}</div>` : '';
-    if (r.health === 'revoked') return `<div class="acct paused-row"><div class="acct-head"><div style="min-width:0"><div class="acct-name" title="${name}">${name}</div></div>${toolbar}</div><div class="err" style="margin-top:8px">登录态已吊销，请重新登录</div>${limitedLine}</div>`;
-    if (!r.ok) return `<div class="acct paused-row"><div class="acct-head"><div style="min-width:0"><div class="acct-name" title="${name}">${name}</div></div>${toolbar}</div><div class="err" style="margin-top:8px">${r.error||'查询失败'}</div>${limitedLine}</div>`;
+      ? `<div class="acct-limited" title="限流：${limitedText}">限流：${limitedText}</div>` : '';
+    const pcard = r.priority ? ' priority-card' : '';
+    if (r.health === 'revoked') return `<div class="acct${pcard} paused-row"><div class="acct-head"><div style="min-width:0"><div class="acct-name" title="${name}">${name}</div></div>${toolbar}</div><div class="err" style="margin-top:8px">登录态已吊销，请重新登录</div>${limitedLine}</div>`;
+    if (!r.ok) return `<div class="acct${pcard} paused-row"><div class="acct-head"><div style="min-width:0"><div class="acct-name" title="${name}">${name}</div></div>${toolbar}</div><div class="err" style="margin-top:8px">${r.error||'查询失败'}</div>${limitedLine}</div>`;
     const hasRemain = typeof r.remain === 'number' && isFinite(r.remain);
     const hasTotal = typeof r.total === 'number' && isFinite(r.total) && r.total > 0;
     const g = Number(r.gained_today || 0), s = Number(r.spent_today || 0);
@@ -854,7 +906,7 @@ function renderAccountRows(rows, meta) {
     if (r.state === 'no_packages') value = '<span class="acct-value" style="font-size:13px;color:var(--muted)">— 上游未返回积分</span>';
     else if (!hasRemain) value = '<span class="acct-value" style="font-size:13px;color:var(--muted)">— 无数值接口</span>';
     else value = `<span class="acct-value">${fmt(r.remain)}</span>${hasTotal?`<small>/${fmt(r.total)}</small>`:''}`;
-    return `<div class="acct ${r.paused?'paused-row':''}" title="${r.uin||r.uid||''}">
+    return `<div class="acct${pcard} ${r.paused?'paused-row':''}" title="${r.uin||r.uid||''}">
       <div class="acct-head"><div style="min-width:0"><div class="acct-name" title="${name}${r.priority?' · 优先':''}">${name}${r.priority?' <span style="color:var(--brand)">★</span>':''}</div><div class="acct-uin">${r.uin||r.uid||''}</div></div>${toolbar}</div>
       <div class="acct-mid">${value}${flow}</div>
       ${r.paused?'<div class="panel-note" style="color:var(--warn);margin-top:5px">已暂停反代</div>':''}
@@ -875,8 +927,10 @@ function renderCredits(data) {
   document.getElementById('meta').textContent = metaText;
   const metaInline = document.getElementById('meta-inline');
   if (metaInline) metaInline.textContent = metaText;
+  const usable = ok.filter(r => limitedModelsOf(r).length === 0).length;
   document.getElementById('kpis').innerHTML = [
     ['总剩余', ok.length ? fmt(remain) : '—'],
+    ['可用账号', ok.length ? usable + ' / ' + ok.length : '—'],
   ].map(([label,value]) => `<div class="kpi"><div class="kpi-label">${label}</div><div class="kpi-value">${value}</div></div>`).join('');
   const us = CACHE.usage || u;
   document.getElementById('usage').innerHTML = [
@@ -884,7 +938,8 @@ function renderCredits(data) {
     ['近 7 天', us.last7, us.gains_last7],
     ['近 30 天', us.last30, us.gains_last30],
   ].map(([label,spent,gain]) => `<div class="usage-card"><div class="usage-label">${label}</div><div class="usage-value">-${fmt(spent)} <span style="font-size:13px;color:var(--ok)">+${fmt(gain)}</span></div></div>`).join('');
-  renderAccountRows(rows, rows.length + ' 个账号');
+  const filtered = rows.filter(matchFilter);
+  renderAccountRows(rows, FILTER === 'all' ? rows.length + ' 个账号' : filtered.length + ' / ' + rows.length + ' 个账号');
 }
 function renderAll() {
   if (CACHE.overview) renderCredits(CACHE.overview);
