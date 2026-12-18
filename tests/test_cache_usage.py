@@ -59,6 +59,41 @@ class TestCacheUsagePassthrough(unittest.TestCase):
         self.assertEqual(usage["prompt_tokens_details"]["cached_tokens"], 80)
         self.assertEqual(usage["cache_creation_input_tokens"], 7)
 
+    def test_reasoning_and_usage_extra(self):
+        t = wn.AnthropicTranslator("model")
+        t.set_cache_usage(read=3, creation=4, reasoning=18, miss=31,
+                          extra={"credit": 0.01, "quota": None})
+        u = t._usage(output=9)
+        self.assertEqual(u["reasoning_tokens"], 18)
+        self.assertEqual(u["cache_read_input_tokens"], 3)
+        self.assertEqual(u["cache_creation_input_tokens"], 4)
+        self.assertEqual(u["x-wb-usage"]["credit"], 0.01)
+        self.assertIn("quota", u["x-wb-usage"])
+
+    def test_openai_reasoning_and_extra(self):
+        cred = wn.Credential(uid="u", uin="u", nickname="n", access_token="t",
+                             refresh_token=None, expires_at=None,
+                             refresh_expires_at=None, domain=None, enterprise_id=None)
+        chunks = [
+            {"choices": [{"delta": {"content": "hi"}}]},
+            {"choices": [], "usage": {
+                "prompt_tokens": 31, "completion_tokens": 5,
+                "completion_tokens_details": {"reasoning_tokens": 18},
+                "prompt_cache_miss_tokens": 31,
+                "credit": 0.02, "original_credit": 0.03, "quota": {"percent": 69},
+            }},
+        ]
+        with patch.object(wn, "_load_cfg", return_value={}), \
+             patch.object(wn.POOL, "pick", return_value=cred), \
+             patch.object(wn.POOL, "token_for", return_value="t"), \
+             patch.object(wn, "forward_chat", return_value=(200, sse(chunks))), \
+             patch.object(wn, "_log_usage"), patch.object(wn, "_log"):
+            result = wn.chat_sync("m", {"messages": [{"role": "user", "content": "hi"}]})
+        usage = result["usage"]
+        self.assertEqual(usage["completion_tokens_details"]["reasoning_tokens"], 18)
+        self.assertEqual(usage["x-wb-usage"]["credit"], 0.02)
+        self.assertEqual(usage["x-wb-usage"]["quota"]["percent"], 69)
+
 
 if __name__ == "__main__":
     unittest.main()

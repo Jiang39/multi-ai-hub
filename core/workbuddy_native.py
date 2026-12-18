@@ -1249,25 +1249,38 @@ class AnthropicTranslator:
         self.stop_reason: str | None = None
         self.output_tokens = 0
         self.reported_input: int | None = None
-        # 缓存命中/写入：标准 Anthropic usage 字段，透传给客户端统计工具（ccswitch 等）。
+        # 缓存命中/写入与思考 token：标准 usage 字段，透传给客户端统计工具（ccswitch 等）。
         self.cache_read_tokens = 0
         self.cache_creation_tokens = 0
+        self.reasoning_tokens = 0
+        self.cache_miss_tokens = 0
+        self.usage_extra: dict[str, Any] = {}  # credit/quota 等非标准扩展
 
-    def set_cache_usage(self, read: int = 0, creation: int = 0) -> None:
-        """收到上游 usage 后更新缓存计数（message_start 先发 0 占位，delta 带真实值）。"""
-        if isinstance(read, (int, float)):
-            self.cache_read_tokens = int(read)
-        if isinstance(creation, (int, float)):
-            self.cache_creation_tokens = int(creation)
+    def set_cache_usage(self, read: int = 0, creation: int = 0,
+                        reasoning: int = 0, miss: int = 0,
+                        extra: dict[str, Any] | None = None) -> None:
+        """收到上游 usage 后更新计数（message_start 先发 0 占位，delta 带真实值）。"""
+        for attr, val in (("cache_read_tokens", read), ("cache_creation_tokens", creation),
+                          ("reasoning_tokens", reasoning), ("cache_miss_tokens", miss)):
+            if isinstance(val, (int, float)):
+                setattr(self, attr, int(val))
+        if isinstance(extra, dict):
+            self.usage_extra.update(extra)
 
     def _usage(self, *, output: int) -> dict[str, Any]:
-        """构造带缓存字段的标准 Anthropic usage。"""
-        return {
+        """构造带缓存/思考字段的标准 Anthropic usage。"""
+        u: dict[str, Any] = {
             "input_tokens": self.reported_input or self.input_tokens,
             "output_tokens": output,
             "cache_read_input_tokens": self.cache_read_tokens,
             "cache_creation_input_tokens": self.cache_creation_tokens,
         }
+        if self.reasoning_tokens:
+            u["reasoning_tokens"] = self.reasoning_tokens
+        # 非标准扩展（credit/quota 等）单独放一个键，不影响标准客户端解析。
+        if self.usage_extra:
+            u["x-wb-usage"] = dict(self.usage_extra)
+        return u
 
     def _started(self, out: list[dict[str, Any]]) -> None:
         if self.started:
@@ -1707,6 +1720,14 @@ def chat_sync(model: str, payload: dict[str, Any],
                                  ("cache_creation_input_tokens", "cache_creation")):
                     if isinstance(u.get(src), (int, float)):
                         upstream_usage[dst] = u[src]
+                # 思考 token / 额度等非标准字段（嵌套字段要单独取）
+                reasoning = (u.get("completion_tokens_details") or {}).get("reasoning_tokens") \
+                    or u.get("completion_thinking_tokens")
+                if isinstance(reasoning, (int, float)):
+                    upstream_usage["reasoning"] = int(reasoning)
+                for k in ("original_credit", "quota", "prompt_cache_miss_tokens"):
+                    if k in u:
+                        upstream_usage[k] = u[k]
             events.extend(translator.push(chunk))
         events.extend(translator.finish())
         amsg = events_to_message(events)
@@ -1739,9 +1760,14 @@ def chat_sync(model: str, payload: dict[str, Any],
                          "length" if amsg.get("stop_reason") == "max_tokens" else "stop")}],
         "usage": {
             "prompt_tokens": inp, "completion_tokens": out, "total_tokens": inp + out,
-            # 标准 OpenAI 缓存字段：ccswitch 等工具据此统计命中率。
+            # 标准字段：ccswitch 等工具据此统计缓存命中率和思考 token。
             "prompt_tokens_details": {"cached_tokens": int(upstream_usage.get("cached", 0))},
+            "completion_tokens_details": {"reasoning_tokens": int(upstream_usage.get("reasoning", 0))},
             "cache_creation_input_tokens": int(upstream_usage.get("cache_creation", 0)),
+            # 非标准扩展（credit/quota 等）单独放，不影响标准客户端解析。
+            "x-wb-usage": {k: upstream_usage[k] for k in
+                           ("credit", "original_credit", "quota", "prompt_cache_miss_tokens")
+                           if k in upstream_usage},
         },
     }
 
@@ -2051,9 +2077,17 @@ def _serve_success(upstream: Any, model: str, req: dict[str, Any], wants_stream:
                                      ("prompt_cache_hit_tokens", "cached"), ("credit", "credit")):
                         if isinstance(u.get(src), (int, float)):
                             usage[dst] = u[src]
-                    # 透传缓存计数给客户端（ccswitch 等统计缓存命中率）
+                    # 透传缓存/思考/额度字段给客户端（ccswitch 等统计工具）
                     creation = u.get("prompt_cache_creation_tokens") or u.get("cache_creation_input_tokens") or 0
-                    translator.set_cache_usage(read=usage.get("cached", 0), creation=creation)
+                    reasoning = (u.get("completion_tokens_details") or {}).get("reasoning_tokens") \
+                        or u.get("completion_thinking_tokens") or 0
+                    extra = {k: u[k] for k in ("credit", "original_credit", "quota")
+                             if k in u}
+                    if "prompt_cache_miss_tokens" in u:
+                        extra["cache_miss_tokens"] = u["prompt_cache_miss_tokens"]
+                    translator.set_cache_usage(read=usage.get("cached", 0), creation=creation,
+                                               reasoning=reasoning, miss=u.get("prompt_cache_miss_tokens", 0),
+                                               extra=extra)
                 for ev, d in translator.push(data):
                     yield ev, d
             for ev, d in translator.finish():
