@@ -602,20 +602,19 @@ PAGE = r"""<!DOCTYPE html>
        color:var(--heading,#1e293b); }
   .meta { color:var(--muted); font-size:12px; margin-right:auto; padding-left:6px;
           border-left:2px solid var(--brand2); }
-  .layout { display:grid; grid-template-columns:minmax(0,1.15fr) minmax(0,1fr); gap:18px; align-items:start; }
+  .layout { display:flex; flex-direction:column; gap:18px; }
   .col { display:flex; flex-direction:column; gap:16px; min-width:0; }
-  .summary-row { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:10px; align-items:stretch; padding:12px 14px 14px; }
+  /* 额度总览压成顶部紧凑横条：kpis + usage 拼成同一行小格，不再用大卡片 */
+  .summary-row { display:flex; flex-wrap:wrap; align-items:stretch; gap:8px; padding:10px 14px 12px; }
   .kpis, .usage { display:contents; }
-  .summary-row .kpi { min-width:0; }
-  .summary-row .usage-card { min-width:0; }
-  .kpi { background:var(--card);
-         border:1px solid var(--border); border-radius:16px; padding:16px 18px;
-         box-shadow:var(--shadow); backdrop-filter:blur(14px); position:relative; overflow:hidden; }
-  .kpi::before { content:""; position:absolute; inset:0 0 auto 0; height:2px; background:var(--brand); opacity:.65; }
-  .kpi-label { font-size:11px; color:var(--muted); letter-spacing:.5px; text-transform:uppercase; }
-  .kpi-value { font-size:25px; font-weight:700; letter-spacing:-.6px; margin-top:8px;
+  .summary-row .kpi, .summary-row .usage-card { min-width:0; }
+  .kpi { background:var(--bg2);
+         border:1px solid var(--border); border-radius:9px; padding:7px 12px;
+         display:flex; align-items:baseline; gap:7px; white-space:nowrap; }
+  .kpi-label { font-size:11px; color:var(--muted); letter-spacing:.3px; }
+  .kpi-value { font-size:15px; font-weight:700; letter-spacing:-.3px;
                font-variant-numeric:tabular-nums; color:#1e293b; }
-  .accounts { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:10px; padding:12px 14px 14px; }
+  .accounts { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:10px; padding:12px 14px 14px; }
   .acct { background:var(--card-solid,#fff); border:1px solid var(--border); border-radius:11px;
           padding:10px 12px; min-width:0; }
   .acct.paused-row { opacity:.6; }
@@ -639,12 +638,15 @@ PAGE = r"""<!DOCTYPE html>
   .acct-value small { font-size:10px; color:var(--muted); font-weight:400; }
   .acct-flow { font-size:11px; white-space:nowrap; font-variant-numeric:tabular-nums; }
   .acct-flow b { font-size:11px; }
-  .usage-card { background:var(--card);
-                border:1px solid var(--border); border-radius:16px; padding:16px 18px;
-                box-shadow:var(--shadow); backdrop-filter:blur(14px); }
-  .usage-label { font-size:11px; color:var(--muted); letter-spacing:.5px; text-transform:uppercase; }
-  .usage-value { font-size:20px; font-weight:700; letter-spacing:-.6px; margin-top:8px;
+  .usage-card { background:var(--bg2);
+                border:1px solid var(--border); border-radius:9px; padding:7px 12px;
+                display:flex; align-items:baseline; gap:7px; white-space:nowrap; }
+  .usage-label { font-size:11px; color:var(--muted); letter-spacing:.3px; }
+  .usage-value { font-size:15px; font-weight:700; letter-spacing:-.3px;
                  font-variant-numeric:tabular-nums; color:#1e293b; }
+  /* 账号卡片里的限流模型小字，过长省略但 hover 可看全名 */
+  .acct-limited { font-size:10px; color:var(--hot); margin-top:6px;
+                  overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
   .panel { background:var(--card); border:1px solid var(--border); border-radius:16px; overflow:hidden;
            box-shadow:var(--shadow); backdrop-filter:blur(14px); }
   .panel-head { padding:14px 18px; border-bottom:1px solid var(--border); display:flex; justify-content:space-between;
@@ -687,7 +689,9 @@ PAGE = r"""<!DOCTYPE html>
                   color:#fff; cursor:pointer; font-size:13px; font-weight:600; }
   .modal button:hover { filter:brightness(1.1); }
   .modal button:disabled { opacity:.5; cursor:default; }
-  @media (max-width:1100px){ .layout{grid-template-columns:1fr} .summary-row{grid-template-columns:repeat(2,1fr)} .kpi-value,.usage-value{font-size:20px} }
+  @media (max-width:1280px){ .accounts{grid-template-columns:repeat(3,minmax(0,1fr))} }
+  @media (max-width:1000px){ .accounts{grid-template-columns:repeat(2,minmax(0,1fr))} }
+  @media (max-width:640px){ .accounts{grid-template-columns:1fr} .summary-row{gap:6px} }
 
 </style>
 </head>
@@ -723,24 +727,18 @@ PAGE = r"""<!DOCTYPE html>
     </div>
   </div>
 </div>
+<div class="panel" style="margin-bottom:18px">
+  <div class="panel-head"><span class="panel-title">额度总览</span><span class="panel-note" id="meta-inline"></span></div>
+  <div class="summary-row">
+    <div class="kpis" id="kpis"></div>
+    <div class="usage" id="usage"></div>
+  </div>
+</div>
 <div class="layout">
   <div class="col">
     <div class="panel">
       <div class="panel-head"><span class="panel-title">账号列表</span><span class="panel-note" id="accounts-meta"></span></div>
       <div class="accounts" id="accounts"><div class="dim">加载中…</div></div>
-    </div>
-  </div>
-  <div class="col">
-    <div class="panel">
-      <div class="panel-head"><span class="panel-title">额度总览</span><span class="panel-note" id="meta-inline"></span></div>
-      <div class="summary-row">
-        <div class="kpis" id="kpis"></div>
-        <div class="usage" id="usage"></div>
-      </div>
-    </div>
-    <div class="panel">
-      <div class="panel-head"><span class="panel-title">模型限流状态</span><span class="panel-note" id="status-meta"></span></div>
-      <div id="model-status" class="dim" style="padding:14px">加载中…</div>
     </div>
   </div>
 </div>
@@ -813,6 +811,24 @@ function sortAccounts(rows) {
     return br - ar;
   });
 }
+// 从 /api/models 的限流矩阵映射出「账号 -> 限流模型名列表」。
+// account 字段可能是 uin，也可能是 uid 前 8 位（设备/新授权号没有 uin），两种都匹配。
+function limitedModelsOf(r) {
+  const uin = String(r.uin ?? '');
+  const uid8 = String(r.uid ?? '').slice(0, 8);
+  if (!uin && !uid8) return [];
+  const models = [];
+  for (const s of (CACHE.models || [])) {
+    if ((s.cells || []).some(c => {
+      if (c.state !== 'limited') return false;
+      const a = String(c.account ?? '');
+      return (uin && a === uin) || (uid8 && a.slice(0, 8) === uid8);
+    })) {
+      models.push(s.model);
+    }
+  }
+  return models;
+}
 function renderAccountRows(rows, meta) {
   const sorted = sortAccounts(rows);
   document.getElementById('accounts').innerHTML = sorted.map(r => {
@@ -822,8 +838,11 @@ function renderAccountRows(rows, meta) {
     const name = aliasOf(key, r.label || r.uid);
     const refreshBtn = `<button class="acct-refresh" title="只刷新这个账号的余额" onclick="refreshAccount('${r.uid}', this)">⟳</button>`;
     const toolbar = `<span class="edit" title="备注名" onclick="editAlias('${key}', '${(r.label||'').replace(/'/g,"")}')">✎</span>${refreshBtn}${prioBtn}${pauseBtn}`;
-    if (r.health === 'revoked') return `<div class="acct paused-row"><div class="acct-head"><div style="min-width:0"><div class="acct-name" title="${name}">${name}</div></div>${toolbar}</div><div class="err" style="margin-top:8px">登录态已吊销，请重新登录</div></div>`;
-    if (!r.ok) return `<div class="acct paused-row"><div class="acct-head"><div style="min-width:0"><div class="acct-name" title="${name}">${name}</div></div>${toolbar}</div><div class="err" style="margin-top:8px">${r.error||'查询失败'}</div></div>`;
+    const limited = limitedModelsOf(r);
+    const limitedLine = limited.length
+      ? `<div class="acct-limited" title="限流：${limited.join(', ')}">限流：${limited.join(', ')}</div>` : '';
+    if (r.health === 'revoked') return `<div class="acct paused-row"><div class="acct-head"><div style="min-width:0"><div class="acct-name" title="${name}">${name}</div></div>${toolbar}</div><div class="err" style="margin-top:8px">登录态已吊销，请重新登录</div>${limitedLine}</div>`;
+    if (!r.ok) return `<div class="acct paused-row"><div class="acct-head"><div style="min-width:0"><div class="acct-name" title="${name}">${name}</div></div>${toolbar}</div><div class="err" style="margin-top:8px">${r.error||'查询失败'}</div>${limitedLine}</div>`;
     const hasRemain = typeof r.remain === 'number' && isFinite(r.remain);
     const hasTotal = typeof r.total === 'number' && isFinite(r.total) && r.total > 0;
     const g = Number(r.gained_today || 0), s = Number(r.spent_today || 0);
@@ -836,6 +855,7 @@ function renderAccountRows(rows, meta) {
       <div class="acct-head"><div style="min-width:0"><div class="acct-name" title="${name}${r.priority?' · 优先':''}">${name}${r.priority?' <span style="color:var(--brand)">★</span>':''}</div><div class="acct-uin">${r.uin||r.uid||''}</div></div>${toolbar}</div>
       <div class="acct-mid">${value}${flow}</div>
       ${r.paused?'<div class="panel-note" style="color:var(--warn);margin-top:5px">已暂停反代</div>':''}
+      ${limitedLine}
     </div>`;
   }).join('');
   if (meta !== undefined) document.getElementById('accounts-meta').textContent = meta;
@@ -848,7 +868,10 @@ function renderCredits(data) {
   const ok = rows.filter(r => !r.paused && r.ok && r.state === 'ok' && typeof r.remain === 'number' && isFinite(r.remain));
   const remain = ok.reduce((s,r)=>s+r.remain,0);
   const u = data.usage || {};
-  document.getElementById('meta').textContent = '更新于 ' + data.at + ' · 手动刷新';
+  const metaText = '更新于 ' + data.at + ' · 手动刷新';
+  document.getElementById('meta').textContent = metaText;
+  const metaInline = document.getElementById('meta-inline');
+  if (metaInline) metaInline.textContent = metaText;
   document.getElementById('kpis').innerHTML = [
     ['总剩余', ok.length ? fmt(remain) : '—'],
   ].map(([label,value]) => `<div class="kpi"><div class="kpi-label">${label}</div><div class="kpi-value">${value}</div></div>`).join('');
@@ -859,41 +882,6 @@ function renderCredits(data) {
     ['近 30 天', us.last30, us.gains_last30],
   ].map(([label,spent,gain]) => `<div class="usage-card"><div class="usage-label">${label}</div><div class="usage-value">-${fmt(spent)} <span style="font-size:13px;color:var(--ok)">+${fmt(gain)}</span></div></div>`).join('');
   renderAccountRows(rows, rows.length + ' 个账号');
-}
-function renderModelStatus(d) {
-  const el = document.getElementById('model-status');
-  const items = d.modelStatus || [];
-  const credits = (CACHE.overview?.accounts) || [];
-  document.getElementById('status-meta').textContent = '手动刷新';
-  // 只展示正在限流的账号：正常账号不占行数，模型没有任何限流账号时整行隐藏。
-  const limitedItems = items
-    .map(s => ({ ...s, cells: (s.cells || []).filter(c => c.state === 'limited') }))
-    .filter(s => s.cells.length);
-  if (!limitedItems.length) { el.innerHTML = '<div class="empty">当前没有账号处于限流状态</div>'; return; }
-  el.innerHTML = '<div class="table-wrap"><table><thead><tr><th>模型</th><th>账号</th><th>状态</th><th class="num">剩余</th><th class="num">消耗</th></tr></thead><tbody>' +
-    limitedItems.flatMap(s => {
-      const free = /hy4flash|free/i.test(s.model);
-      return (s.cells || []).map((c, i) => {
-        // 设备授权的新号可能没有 uin，矩阵的 account 就是 uid；两种都要匹配
-        const bal = credits.find(b => String(b.uin) === String(c.account)) ||
-                    credits.find(b => String(b.uid || '').slice(0, 8) === String(c.account).slice(0, 8));
-        const remain = bal && typeof bal.remain === 'number' ? fmt(bal.remain) : '—';
-        const used = free ? '<span style="color:var(--ok)">免费</span>'
-                          : (bal && typeof bal.used === 'number' ? fmt(bal.used) : '—');
-        const key = bal ? (bal.key || bal.platform+':'+bal.uid) : c.account;
-        const displayName = bal ? aliasOf(key, c.name || c.account) : (c.name || c.account);
-        const limited = c.state === 'limited';
-        // 账号级冷却（登录态失效/整号限流）对该账号所有模型都成立，需要和模型级区分，
-        // 否则用户会以为只有这一个模型不能用。
-        const scopeTag = limited && c.reason === 'account'
-          ? `<span class="recover" style="opacity:.75">整号停用</span>` : '';
-        const badge = limited
-          ? `<span class="badge hot"><span class="dot"></span>限流中</span>${scopeTag}<span class="recover">${c.recovery || ''} 恢复</span>`
-          : `<span class="badge ok"><span class="dot"></span>正常</span>`;
-        const model = i === 0 ? `<td rowspan="${(s.cells||[]).length}"><b>${s.model}</b><div class="panel-note" style="margin-top:4px">${free ? '免费模型 · ' : ''}429 ${s.rate429||0} 次</div></td>` : '';
-        return `<tr>${model}<td>${displayName}</td><td>${badge}</td><td class="num">${remain}</td><td class="num">${used}</td></tr>`;
-      });
-    }).join('') + '</tbody></table></div>';
 }
 function renderAll() {
   if (CACHE.overview) renderCredits(CACHE.overview);
@@ -1033,8 +1021,8 @@ async function load(force) {
     fetch('/api/usage',{cache:'no-store'}).then(r=>r.json()),
   ]);
   CACHE.usage = usage;
+  CACHE.models = models.modelStatus || [];
   renderCredits(overview);
-  renderModelStatus(models);
 }
 async function manualRefresh() {
   const btn = document.getElementById('refresh-btn');
@@ -1080,8 +1068,8 @@ async function manualRefresh() {
             fetch('/api/usage', {cache:'no-store'}).then(r=>r.json()),
           ]);
           CACHE.usage = usage;
+          CACHE.models = models.modelStatus || [];
           renderCredits(overview);
-          renderModelStatus(models);
           meta.textContent = '✓ 已刷新 · ' + (overview.at || '') + ' · 手动刷新';
           finished = true;
         }
@@ -1095,7 +1083,8 @@ async function manualRefresh() {
         fetch('/api/usage', {cache:'no-store'}).then(r=>r.json()),
       ]);
       CACHE.usage = usage;
-      renderCredits(overview); renderModelStatus(models);
+      CACHE.models = models.modelStatus || [];
+      renderCredits(overview);
       meta.textContent = '✓ 已刷新 · ' + (overview.at || '') + ' · 手动刷新';
     }
   } catch(e) {

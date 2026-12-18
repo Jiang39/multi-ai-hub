@@ -1,4 +1,4 @@
-"""错误三级分类回归测试：request/account/edge 的判定与旧行为 parity。"""
+"""错误三级分类判定：request/account/edge 的分类与迁移条件。"""
 from __future__ import annotations
 
 import unittest
@@ -48,8 +48,8 @@ class ClassifyTests(unittest.TestCase):
         self.assertEqual(classify_error({}, status=403, message="Your account has been restricted due to unusual activity"),
                          ErrorClass.ACCOUNT)
 
-    def test_should_migrate_parity(self):
-        """重构后 should_migrate 只认 EDGE，旧断言必须保持。"""
+    def test_should_migrate_only_on_edge(self):
+        """should_migrate 只对 EDGE 类错误返回 True。"""
         self.assertTrue(should_migrate({"error": {"message": "isQueued 10605 RESOURCE_LIMIT"}}))
         self.assertFalse(should_migrate({"error": {"message": "invalid api key"}}))
         self.assertFalse(should_migrate({"error": {"type": "invalid_request", "message": "unauthorized"}}))

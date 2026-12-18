@@ -1,4 +1,4 @@
-"""401 登录态失效时的账号切换回归测试（不联网，全部 mock）。"""
+"""登录态失效/限流/11140 风控时的账号切换回归测试（不联网，全部 mock）。"""
 from __future__ import annotations
 
 import sys
