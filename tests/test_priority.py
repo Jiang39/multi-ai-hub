@@ -60,6 +60,18 @@ class PriorityAccountPickTests(unittest.TestCase):
         rich_n = picks.count("rich")
         self.assertGreater(rich_n, 40, f"富号应占绝大多数，实际 {rich_n}/50")
 
+    def test_all_priority_accounts_below_floor_falls_back(self):
+        """所有优先号都低于阈值时回落到原加权逻辑，不再优先。"""
+        p1, p2, rich = _cred("P1"), _cred("P2"), _cred("rich")
+        pool = self._pool([p1, p2, rich])
+        cfg = self._cfg(priorityAccounts=["P1", "P2"], stickyRouting=False)
+        bal = {"P1": 50.0, "P2": 80.0, "rich": 3000.0}
+        with mock.patch.object(wn, "_load_cfg", return_value=cfg), \
+             mock.patch("core.workbuddy_data.credits_by_uid", return_value=bal):
+            picks = [pool.pick().uid for _ in range(50)]
+        rich_n = picks.count("rich")
+        self.assertGreater(rich_n, 40, f"全部低余额时应走富号，实际 {rich_n}/50")
+
     def test_unknown_balance_fails_open_to_priority_account(self):
         """余额未知（None / 查询失败 / no_packages）时 fail-open 选中优先账号。"""
         p1, other = _cred("P1"), _cred("other")
@@ -108,15 +120,26 @@ class PriorityAccountPickTests(unittest.TestCase):
             got = pool.pick(preferred="pinned")
         self.assertEqual(got.uid, "pinned")
 
-    def test_multiple_priority_accounts_follow_config_order(self):
-        """多个优先账号按配置列表顺序取第一个可用的。"""
+    def test_multiple_priority_accounts_rotate_within_group(self):
+        """多个优先账号都可用时只在组内轮换，不固定取配置顺序第一个。"""
         p1, p2, other = _cred("P1"), _cred("P2"), _cred("other")
         pool = self._pool([other, p2, p1])
         cfg = self._cfg(priorityAccounts=["P2", "P1"])
-        # P2 余额充足，应排在 P1 前面
-        got = self._pick(pool, cfg, {"P1": 5000.0, "P2": 5000.0, "other": 5000.0})
-        self.assertEqual(got.uid, "P2")
-        # P2 余额不足、P1 充足，应降级取 P1
+        bal = {"P1": 5000.0, "P2": 5000.0, "other": 5000.0}
+        with mock.patch.object(wn, "_load_cfg", return_value=cfg), \
+             mock.patch("core.workbuddy_data.credits_by_uid", return_value=bal):
+            picks = [pool.pick().uid for _ in range(60)]
+        # 只在优先组内选，不落到 other；且 P1/P2 都被用到（不会固定 P2）。
+        self.assertTrue(set(picks) <= {"P1", "P2"}, f"应只在优先组内选，实际 {set(picks)}")
+        self.assertGreater(picks.count("P1"), 0, "P1 应被轮换到")
+        self.assertGreater(picks.count("P2"), 0, "P2 应被轮换到")
+
+    def test_multiple_priority_accounts_skip_low_and_blocked(self):
+        """优先组内余额不足或冷却的账号被跳过，从剩余优先号中选。"""
+        p1, p2, other = _cred("P1"), _cred("P2"), _cred("other")
+        pool = self._pool([other, p2, p1])
+        cfg = self._cfg(priorityAccounts=["P2", "P1"])
+        # P2 余额不足、P1 充足，应取 P1
         got2 = self._pick(pool, cfg, {"P1": 5000.0, "P2": 10.0, "other": 5000.0})
         self.assertEqual(got2.uid, "P1")
         # P2 冷却，应取 P1

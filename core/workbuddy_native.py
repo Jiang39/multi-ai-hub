@@ -258,6 +258,7 @@ class AccountPool:
         self.cooldowns: dict[str, int] = {}
         self.refreshed: dict[str, str] = {}
         self.cursor = 0
+        self._priority_cursor = 0
         self.scanned_at = 0
         # 低余额迁移记忆：{session_key: (uid, expire_ms)}。sticky 目标余额过低时
         # 迁移到富号并记住，避免下一轮又被 hash 回穷号反复横跳。进程内、带 TTL。
@@ -545,12 +546,15 @@ class AccountPool:
                     if c.uid.lower() == needle or c.uin.lower() == needle or c.nickname.lower() == needle:
                         return c
             # 账号优先：在显式 pin 之后、sticky 之前。只作用于当前 lst（已含 realm
-            # 隔离与暂停过滤），按配置顺序取第一个可用且余额达标的优先号。
+            # 隔离与暂停过滤）。收集所有可用且余额达标的优先号，在组内按余额加权轮换，
+            # 而不是固定取配置顺序第一个——否则第一个优先号会被反复打爆（实测 10 次
+            # pick 全落同一个号，触发 429 + 20h 模型冷却）。全部低于阈值才回落原规则。
             # 匹配口径与 preferred 一致（uid/uin/nickname 大小写不敏感），uid 全串优先。
             priority_accounts = cfg.get("priorityAccounts") or []
             if priority_accounts:
                 priority_needles = [str(x).strip().lower() for x in priority_accounts
                                     if isinstance(x, str) and str(x).strip()]
+                priority_cands: list[Credential] = []
                 for needle in priority_needles:
                     c = next((x for x in lst
                               if x.uid.lower() == needle or x.uin.lower() == needle
@@ -562,10 +566,16 @@ class AccountPool:
                     if value is None:
                         # 未知（查询失败/no_packages/error）：fail-open，尊重用户意图，
                         # 不把「查不到」误判成 0 而跳过优先号。
-                        return c
-                    if isinstance(value, (int, float)) and value >= priority_floor:
-                        return c
-                    # 数字且低于阈值：不返回，落到 sticky/加权逻辑自然降级。
+                        priority_cands.append(c)
+                    elif isinstance(value, (int, float)) and value >= priority_floor:
+                        priority_cands.append(c)
+                    # 数字且低于阈值：不加入优先候选，落到 sticky/加权逻辑自然降级。
+                if priority_cands:
+                    # 组内轮询而非余额加权：余额加权会让组内富号承受绝大多数请求，
+                    # 短时间集中打同一个号正是 429/风控的诱因。轮询让优先号均衡消耗。
+                    pick = priority_cands[self._priority_cursor % len(priority_cands)]
+                    self._priority_cursor = (self._priority_cursor + 1) % len(priority_cands)
+                    return pick
             if cfg.get("stickyRouting") and session_key:
                 want = lst[int.from_bytes(hashlib.sha256(session_key.encode()).digest()[:8], "big") % len(lst)]
                 # 达标候选（未冷却且余额 >= 阈值）：余额加权从这里选，让富号真正多消耗。
