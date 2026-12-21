@@ -44,6 +44,42 @@ class SigninGainsTests(unittest.TestCase):
         # 签到分 100（取一次）+ 礼物 15 + 任务 50 + 连登 50；今日+100 不重复加
         self.assertEqual(gains["today"], 215.0)
 
+    def test_summary_row_not_double_count_gift(self):
+        """同一账号既有逐账号行、又有 ALL 汇总行含相同礼物时，礼物只算一次。"""
+        stamp = self._today_stamp()
+        lines = [
+            (stamp, {"uid_hint": "abc12345…", "result": "ALREADY",
+                     "report": "今日已签过（今日 +100）；领旅行礼物 +7 积分",
+                     "account": "账号甲"}),
+            (stamp, {"result": "ALL", "accounts": [
+                {"uid": "abc12345-full", "account": "账号甲",
+                 "report": "今日已签过（今日 +100）；领旅行礼物 +7 积分"}]}),
+        ]
+        aliases = {"abc12345": {"abc12345-full"}, "账号甲": {"abc12345-full"},
+                   "abc12345-full": {"abc12345-full"}}
+        with patch.object(wd, "_account_aliases", aliases, create=True):
+            gains = self._run(lines)
+        # 签到 100 + 礼物 7（汇总行不重复计 7），不是 100+14
+        self.assertEqual(gains["today"], 107.0)
+
+    def test_uid_hint_and_account_name_not_double_counted(self):
+        """同一账号的 uid_hint("8位…") 行和 account(账号名) 行只算一次签到分。"""
+        stamp = self._today_stamp()
+        lines = [
+            (stamp, {"uid_hint": "abc12345…", "result": "CLAIMED",
+                     "report": "成功领取 100 积分"}),
+            (stamp, {"account": "账号甲", "result": "CLAIMED",
+                     "report": "成功领取 100 积分"}),
+        ]
+        aliases = {
+            "abc12345": {"uid-full-1"},
+            "账号甲": {"uid-full-1"},
+        }
+        with patch.object(wd, "_account_aliases", aliases, create=True):
+            gains = self._run(lines)
+        # 两行指向同一 uid，签到分当日只取一次 100，不是 200
+        self.assertEqual(gains["today"], 100.0)
+
     def test_first_buddy_and_growth_field_counted(self):
         payload = {
             "accounts": [{
@@ -350,6 +386,29 @@ class PerAccountTodayTests(unittest.TestCase):
                 got = wd.per_account_today()
         # 签到分只取一次 100，礼物 +10 累加，不应因 ALREADY 轮重复计 100
         self.assertEqual(got["A"]["gained"], 110.0)
+
+    def test_single_account_row_counted_in_per_account(self):
+        """逐账号落盘/补签补录的单账号行（无 accounts 数组）也要计入卡片收益。"""
+        import json as _json
+        from datetime import datetime as _dt, timedelta, timezone
+        tz = timezone(timedelta(hours=8))
+        stamp = _dt.now(tz).strftime("%Y-%m-%d %H:%M:%S")
+        lines = [
+            f"[{stamp}] " + _json.dumps({"account": "补签号", "result": "CLAIMED",
+                                          "report": "成功领取 100 积分（连续 3 天，累计 300 积分）",
+                                          "credit": 100}),
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "pool").mkdir()
+            (root / "signin.log").write_text("\n".join(lines), encoding="utf-8")
+            (root / "gateway.log").write_text("", encoding="utf-8")
+            with patch.object(wd, "SIGNIN_LOG", root / "signin.log"), \
+                 patch.object(wd, "POOL_DIR", root), \
+                 patch.object(wd, "POOL_FILES_DIR", root / "pool"), \
+                 patch.multiple(wd, ACCOUNTS_FILE=root / "none.json"):
+                got = wd.per_account_today()
+        self.assertEqual(got["补签号"]["gained"], 100.0)
 
     def test_first_buddy_in_growth_field_counted(self):
         import json as _json

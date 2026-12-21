@@ -647,6 +647,10 @@ PAGE = r"""<!DOCTYPE html>
                   white-space:nowrap; flex-shrink:0; }
   .acct-refresh:hover { background:var(--brand); color:#fff; }
   .acct-refresh:disabled { opacity:.5; cursor:default; }
+  .acct-delete { cursor:pointer; font-size:12px; line-height:1; padding:3px 6px;
+                 border:1px solid var(--border-strong); border-radius:6px; background:transparent; color:var(--muted);
+                 white-space:nowrap; flex-shrink:0; }
+  .acct-delete:hover { color:var(--hot); border-color:var(--hot); background:rgba(239,68,68,.08); }
   .acct-mid { display:flex; align-items:baseline; justify-content:space-between; gap:6px; margin-top:7px; }
   .acct-value { font-size:19px; font-weight:700; font-variant-numeric:tabular-nums; color:#1e293b; }
   .acct-value small { font-size:10px; color:var(--muted); font-weight:400; }
@@ -786,13 +790,39 @@ async function editAlias(key, current) {
     renderAll();
   } catch(e) { alert('保存备注失败: '+e); }
 }
+// 刷新进行中时，SSE 推来的 row / 完成事件的 accounts 都早于用户的本地切换；
+// 渲染前叠加上 localFlags，避免刚点的暂停/优先被旧数据覆盖。
+function applyLocalFlags(row) {
+  const f = (CACHE.localFlags || {})[String(row && row.uid)];
+  if (!f) return row;
+  if ('paused' in f) row.paused = f.paused;
+  if ('priority' in f) row.priority = f.priority;
+  return row;
+}
+// 暂停名单变化会改变消耗统计与限流矩阵的过滤口径；后台补拉，不阻塞按钮反馈。
+async function refreshStatsAfterToggle() {
+  try {
+    const [usage, models] = await Promise.all([
+      fetch('/api/usage',{cache:'no-store'}).then(r=>r.json()),
+      fetch('/api/models',{cache:'no-store'}).then(r=>r.json()),
+    ]);
+    CACHE.usage = usage;
+    CACHE.models = models.modelStatus || [];
+    if (CACHE.overview) renderCredits(CACHE.overview);
+  } catch(e) { /* 统计刷新失败不影响已保存的开关状态 */ }
+}
 async function togglePause(uid, paused) {
   try {
     const r = await (await fetch('/api/pause', {method:'POST', headers:{'content-type':'application/json'},
       body: JSON.stringify({uid, paused})})).json();
     if (!r.ok) throw new Error(r.error || '保存失败');
-    await load();
+    CACHE.localFlags = CACHE.localFlags || {};
+    CACHE.localFlags[String(uid)] = {...(CACHE.localFlags[String(uid)] || {}), paused};
+    const row = CACHE.overview && (CACHE.overview.accounts || []).find(x => String(x.uid) === String(uid));
+    if (row) { row.paused = paused; }
+    renderCredits(CACHE.overview);
     toast(paused ? '已暂停反代' : '已恢复反代');
+    refreshStatsAfterToggle();  // 消耗/限流按新暂停名单重算（后台）
   } catch(e) { alert('暂停反代设置失败: '+e); }
 }
 async function togglePriority(uid, priority) {
@@ -800,9 +830,32 @@ async function togglePriority(uid, priority) {
     const r = await (await fetch('/api/priority', {method:'POST', headers:{'content-type':'application/json'},
       body: JSON.stringify({uid, priority})})).json();
     if (!r.ok) throw new Error(r.error || '保存失败');
-    await load();
+    CACHE.localFlags = CACHE.localFlags || {};
+    CACHE.localFlags[String(uid)] = {...(CACHE.localFlags[String(uid)] || {}), priority};
+    const row = CACHE.overview && (CACHE.overview.accounts || []).find(x => String(x.uid) === String(uid));
+    if (row) { row.priority = priority; }
+    renderCredits(CACHE.overview);
     toast(priority ? '已设为优先账号' : '已取消优先');
   } catch(e) { alert('优先使用设置失败: '+e); }
+}
+async function deleteAccount(uid, name) {
+  const label = name || String(uid).slice(0, 8);
+  if (!window.confirm('确定删除账号「' + label + '」？\n\n将解绑签到、删除本地凭据与网关池文件，并从优先/暂停名单中移除。此操作不可撤销。')) return;
+  try {
+    const r = await (await fetch('/api/delete-account', {method:'POST', headers:{'content-type':'application/json'},
+      body: JSON.stringify({uid})})).json();
+    if (!r.ok) throw new Error(r.error || '删除失败');
+    toast('已删除账号「' + label + '」' + (r.warnings && r.warnings.length ? '（部分清理有警告）' : ''));
+    // 立即从本地列表移除该行，不依赖后续 load()/SSE 是否成功——否则删除后账号会
+    // 因为旧缓存或刷新竞态重新出现在列表末尾。清掉 localFlags 防止再被叠加回来。
+    if (CACHE.localFlags) delete CACHE.localFlags[String(uid)];
+    if (CACHE.overview && Array.isArray(CACHE.overview.accounts)) {
+      CACHE.overview.accounts = CACHE.overview.accounts.filter(x => String(x.uid) !== String(uid));
+      renderCredits(CACHE.overview);
+    }
+    // 再拉一次最终快照（含余额/限流）确认；失败也不影响上面已移除的本地行。
+    try { await load(); } catch(e) { /* 本地已移除，统计刷新失败不影响删除结果 */ }
+  } catch(e) { alert('删除账号失败: ' + e); }
 }
 async function refreshAccount(uid, btn) {
   if (btn.disabled) return;
@@ -827,7 +880,7 @@ async function refreshAccount(uid, btn) {
     document.querySelectorAll('.acct-refresh').forEach(b => { b.disabled = false; b.textContent = '⟳'; });
   }
 }
-let CACHE = {};
+let CACHE = {localFlags: {}};  // localFlags: uid -> {paused?,priority?}，刷新期间本地切换的标记
 let FILTER = 'all';
 let toastTimer = null;
 function toast(msg) {
@@ -867,11 +920,15 @@ function limitedModelsOf(r) {
   const uid8 = String(r.uid ?? '').slice(0, 8);
   if (!uin && !uid8) return [];
   const out = [];
+  let wholeShown = false;
   for (const s of (CACHE.models || [])) {
     for (const c of (s.cells || [])) {
       if (c.state !== 'limited') continue;
       const a = String(c.account ?? '');
       if (!((uin && a === uin) || (uid8 && a.slice(0, 8) === uid8))) continue;
+      // 账号级冷却（整号停用）对所有模型都一样，只在第一条显示，避免卡片限流行刷屏。
+      if (c.reason === 'account' && wholeShown) continue;
+      if (c.reason === 'account') wholeShown = true;
       out.push({model: s.model, recovery: c.recovery || '', whole: c.reason === 'account'});
     }
   }
@@ -890,7 +947,8 @@ function renderAccountRows(rows, meta) {
     const prioBtn = `<button class="pause-btn priority-btn ${r.priority?'on':''}" title="优先使用：打开后优先消耗该账号额度，低于阈值时自动换其他账号" onclick="togglePriority('${r.uid}', ${r.priority?'false':'true'})">${r.priority?'★ 优先':'☆ 优先'}</button>`;
     const name = aliasOf(key, r.label || r.uid);
     const refreshBtn = `<button class="acct-refresh" title="只刷新这个账号的余额" onclick="refreshAccount('${r.uid}', this)">⟳</button>`;
-    const toolbar = `<span class="edit" title="备注名" onclick="editAlias('${key}', '${(r.label||'').replace(/'/g,"")}')">✎</span>${refreshBtn}${prioBtn}${pauseBtn}`;
+    const delBtn = `<button class="acct-delete" title="删除账号（解绑并清除凭据）" onclick="deleteAccount('${r.uid}', '${(r.label||r.uid||'').replace(/'/g,"")}')">✕</button>`;
+    const toolbar = `<span class="edit" title="备注名" onclick="editAlias('${key}', '${(r.label||'').replace(/'/g,"")}')">✎</span>${refreshBtn}${prioBtn}${pauseBtn}${delBtn}`;
     const limited = limitedModelsOf(r);
     const limitedText = limited.map(x => x.model + (x.recovery ? ' · ' + x.recovery : '') + (x.whole ? '（整号停用）' : '')).join(', ');
     const limitedLine = limited.length
@@ -1073,12 +1131,12 @@ async function submitImport() {
 }
 async function load(force) {
   const overviewUrl = force ? '/api/overview?force=1' : '/api/overview';
-  const [overview, models, usage] = await Promise.all([
+  const [overview, models] = await Promise.all([
     fetch(overviewUrl,{cache:'no-store'}).then(r=>r.json()),
     fetch('/api/models',{cache:'no-store'}).then(r=>r.json()),
-    fetch('/api/usage',{cache:'no-store'}).then(r=>r.json()),
   ]);
-  CACHE.usage = usage;
+  // overview 已包含 usage（snapshot_credits 内复用 gains 算过一次），不再单独请求 /api/usage。
+  CACHE.usage = overview.usage || CACHE.usage;
   CACHE.models = models.modelStatus || [];
   renderCredits(overview);
 }
@@ -1113,19 +1171,25 @@ async function manualRefresh() {
         if (ev.row) {
           const k = String(ev.row.key || ev.row.uid || ev.row.platform);
           const pos = byKey.get(k);
-          if (pos !== undefined) rows[pos] = ev.row;
-          else { byKey.set(k, rows.length); rows.push(ev.row); }
+          const row = applyLocalFlags(ev.row);
+          if (pos !== undefined) rows[pos] = row;
+          else { byKey.set(k, rows.length); rows.push(row); }
           renderAccountRows(rows, `已更新 ${ev.done}/${ev.total} · 刷新中…`);
           meta.textContent = `正在查询各账号余额… ${ev.done}/${ev.total}`;
         }
         if (ev.done === true) {
-          // 全部账号查完：拉一次完整快照更新汇总数字/今日收益/限流状态。
-          const [overview, models, usage] = await Promise.all([
-            fetch('/api/overview', {cache:'no-store'}).then(r=>r.json()),
-            fetch('/api/models', {cache:'no-store'}).then(r=>r.json()),
-            fetch('/api/usage', {cache:'no-store'}).then(r=>r.json()),
-          ]);
-          CACHE.usage = usage;
+          // 余额已逐行收齐，完成事件也带了 usage/at：本地合成快照，
+          // 不再拉 /api/overview（那会触发第二次全量余额查询，多等约 2-3 秒）。
+          // 只拉 models 更新限流状态。
+          const models = await (await fetch('/api/models',{cache:'no-store'})).json();
+          // 用完成事件里的最终账号（含健康探测修正），没有才回退逐行收齐的 rows；
+          // 再叠加 localFlags，防止刷新期间切换的暂停/优先被旧快照覆盖。
+          const accounts = (ev.accounts || rows).map(applyLocalFlags);
+          CACHE.localFlags = {};
+          const overview = {at: ev.at, accounts,
+                            usage: ev.usage || CACHE.overview?.usage,
+                            gains: ev.gains};
+          CACHE.usage = overview.usage || CACHE.usage;
           CACHE.models = models.modelStatus || [];
           renderCredits(overview);
           meta.textContent = '✓ 已刷新 · ' + (overview.at || '') + ' · 手动刷新';
@@ -1135,12 +1199,13 @@ async function manualRefresh() {
     }
     // 流读完但没收到完成事件：兜底拉一次快照，不能让用户停在「刷新中」。
     if (!finished) {
-      const [overview, models, usage] = await Promise.all([
+      const [overview, models] = await Promise.all([
         fetch('/api/overview', {cache:'no-store'}).then(r=>r.json()),
         fetch('/api/models', {cache:'no-store'}).then(r=>r.json()),
-        fetch('/api/usage', {cache:'no-store'}).then(r=>r.json()),
       ]);
-      CACHE.usage = usage;
+      overview.accounts = (overview.accounts || []).map(applyLocalFlags);
+      CACHE.localFlags = {};
+      CACHE.usage = overview.usage || CACHE.usage;
       CACHE.models = models.modelStatus || [];
       renderCredits(overview);
       meta.textContent = '✓ 已刷新 · ' + (overview.at || '') + ' · 手动刷新';
@@ -1280,8 +1345,11 @@ class PanelHandler(LocalOnlyMixin, BaseHTTPRequestHandler):
 
         try:
             snap = self.svc.snapshot_credits(force=True, on_row=on_row)
+            # 逐行 row 在健康探测之前推送；完成事件补发修正后的最终账号，
+            # 前端据此渲染，避免吊销账号刷新后丢失 health/ok 标记。
             push({"done": True, "at": snap.get("at", ""),
-                  "usage": snap.get("usage"), "gains": snap.get("gains")})
+                  "usage": snap.get("usage"), "gains": snap.get("gains"),
+                  "accounts": snap.get("accounts")})
         except Exception as exc:
             push({"error": str(exc)[:200]})
 
@@ -1419,6 +1487,12 @@ class PanelHandler(LocalOnlyMixin, BaseHTTPRequestHandler):
                 return
             from core.service import set_account_priority
             self._json(set_account_priority(str(data.get("uid", "")), bool(data.get("priority"))))
+        elif path == "/api/delete-account":
+            data = self._read_body()
+            if data is None:
+                return
+            from core.service import delete_account
+            self._json(delete_account(str(data.get("uid", ""))))
         elif path == "/api/login/start":
             from core import device_login
             self._json(device_login.start())
@@ -1515,6 +1589,44 @@ class GatewayHandler(LocalOnlyMixin, BaseHTTPRequestHandler):
     def log_message(self, fmt: str, *args: Any) -> None:
         pass
 
+    def _reject_foreign_request(self) -> bool:  # type: ignore[no-untyped-def]
+        """网关在隧道模式下放行非本地 Host；面板仍用父类本地限制。
+
+        放行仅由 HUB_ALLOW_TUNNEL_HOST=1 开启，且端口级生效：面板进程不设此变量。
+        安全边界由 API key 白名单承担。
+        """
+        from core import gateway_keys as gk
+        if not gk.ALLOW_TUNNEL_HOST:
+            return super()._reject_foreign_request()
+        # 隧道模式仍拒绝带外部 Origin 的浏览器请求（api key 客户端通常不发 Origin）
+        origin = (self.headers.get("origin") or "").strip()  # type: ignore[attr-defined]
+        if origin:
+            o = urlparse(origin)
+            if o.hostname not in ("127.0.0.1", "localhost", "::1", "localhost.run"):
+                self._json({"error": "forbidden origin"}, 403)  # type: ignore[attr-defined]
+                return True
+        return False
+
+    def _authorize(self) -> dict[str, Any] | None:
+        """校验 API key 白名单；失败时已回 401，返回 None。"""
+        from core import gateway_keys as gk
+        info = gk.authenticate(self.headers)
+        if info is None:
+            self._json({"error": {"message": "invalid api key", "type": "authentication_error"}}, 401)
+            return None
+        self._key_info = info  # type: ignore[attr-defined]
+        return info
+
+    def _check_model(self, model: str) -> bool:
+        """校验当前 key 是否允许指定模型；失败时已回 403，返回 False。"""
+        from core import gateway_keys as gk
+        info = getattr(self, "_key_info", {})
+        if gk.model_allowed(info, model):
+            return True
+        self._json({"error": {"message": f"model '{model}' not allowed for this api key",
+                              "type": "permission_error"}}, 403)
+        return False
+
     def _json(self, data: Any, status: int = 200) -> None:
         body = json.dumps(data, ensure_ascii=False).encode("utf-8")
         self.send_response(status)
@@ -1535,6 +1647,8 @@ class GatewayHandler(LocalOnlyMixin, BaseHTTPRequestHandler):
         self._req_id()
         if self._reject_foreign_request():
             return
+        if self._authorize() is None:
+            return
         path = urlparse(self.path).path
         if path == "/v1/models":
             # 默认只列统一别名：客户端不必关心平台，后台自动代理 + 失败换平台。
@@ -1551,6 +1665,11 @@ class GatewayHandler(LocalOnlyMixin, BaseHTTPRequestHandler):
                      p in tool_pool for p, _ in ALIAS_ROUTES[a]) else ["text"]}
                 for a in ALIAS_ROUTES
             ]
+            # 按 key 的模型白名单过滤：客户端只看到自己能用的模型
+            from core import gateway_keys as gk
+            info = getattr(self, "_key_info", {})
+            if info.get("models") is not None:
+                models = [m for m in models if gk.model_allowed(info, m["id"])]
             self._json({"object": "list", "data": models})
         elif path in ANTHROPIC_PATHS:
             self._proxy_anthropic(path, b"")
@@ -1576,6 +1695,9 @@ class GatewayHandler(LocalOnlyMixin, BaseHTTPRequestHandler):
             return
         # workbuddy/模型 前缀：剥掉后走原生协议（上游不认识带前缀的模型名，直接传会 11102）
         model_name = payload.get("model") if isinstance(payload.get("model"), str) else ""
+        # API key 模型白名单：按客户端传入的原始模型名（含 Claude 别名）校验
+        if not self._check_model(model_name):
+            return
         forced_wb = False
         if model_name.startswith("workbuddy/"):
             # 显式 workbuddy/ 前缀：剥掉给上游，但强制 WorkBuddy，不进自动路由池。
@@ -1784,11 +1906,67 @@ class GatewayHandler(LocalOnlyMixin, BaseHTTPRequestHandler):
                 result["error"].setdefault("request_id", request_id)
         return result
 
+    def _send_openai_sse(self, result: dict[str, Any]) -> None:
+        """把聚合好的 chat.completion 作为 OpenAI SSE 流发出去。
+
+        WorkBuddy 等客户端以 stream=true 请求并期待 SSE；上游虽是流式的，但
+        _auto_chat 聚合成了完整结果，这里按 chat.completion.chunk 规范拆块补回。
+        """
+        rid = getattr(self, "_request_id", "") or uuid.uuid4().hex
+        created = int(result.get("created") or time.time())
+        model = str(result.get("model") or "")
+        choices = result.get("choices") or []
+        first = choices[0] if choices and isinstance(choices[0], dict) else {}
+        msg = first.get("message") or {}
+        finish = first.get("finish_reason") or "stop"
+
+        def chunk(delta: dict[str, Any], fr: Any = None) -> str:
+            obj = {"id": rid, "object": "chat.completion.chunk", "created": created,
+                   "model": model, "choices": [{"index": 0, "delta": delta,
+                                                 "finish_reason": fr}]}
+            return "data: " + json.dumps(obj, ensure_ascii=False) + "\n\n"
+
+        self.send_response(200)
+        self.send_header("content-type", "text/event-stream; charset=utf-8")
+        self.send_header("cache-control", "no-cache")
+        self.send_header("connection", "close")
+        self.send_header("x-accel-buffering", "no")
+        self.end_headers()
+        try:
+            self.wfile.write(chunk({"role": "assistant", "content": ""}).encode("utf-8"))
+            content = msg.get("content")
+            if content:
+                # 按较小块切分，保证客户端能持续收到字节（也避免单块过大被代理缓冲）
+                text = str(content)
+                step = 512
+                for i in range(0, len(text), step):
+                    self.wfile.write(chunk({"content": text[i:i + step]}).encode("utf-8"))
+                    self.wfile.flush()
+            tools = msg.get("tool_calls") or []
+            for idx, tc in enumerate(tools):
+                fn = (tc.get("function") or {}) if isinstance(tc, dict) else {}
+                self.wfile.write(chunk({"tool_calls": [{
+                    "index": idx, "id": tc.get("id"), "type": "function",
+                    "function": {"name": fn.get("name"), "arguments": ""},
+                }]}).encode("utf-8"))
+                args = str(fn.get("arguments") or "")
+                for i in range(0, len(args), 512):
+                    self.wfile.write(chunk({"tool_calls": [{
+                        "index": idx, "function": {"arguments": args[i:i + 512]},
+                    }]}).encode("utf-8"))
+            self.wfile.write(chunk({}, finish).encode("utf-8"))
+            self.wfile.write(b"data: [DONE]\n\n")
+            self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
+
     def do_POST(self) -> None:  # noqa: N802
         self._req_id()
         from core.auto_route import reload_config
         reload_config()  # 每个请求热加载：改配置无需重启网关
         if self._reject_foreign_request():
+            return
+        if self._authorize() is None:
             return
         path = urlparse(self.path).path
         if path in ANTHROPIC_PATHS:
@@ -1829,6 +2007,9 @@ class GatewayHandler(LocalOnlyMixin, BaseHTTPRequestHandler):
         if payload is None:
             return
         model = str(payload.get("model") or "")
+        if not self._check_model(model):
+            return
+        stream = bool(payload.get("stream"))
         explicit = "/" in model
         preferred = self.headers.get("x-hub-account")
         from core.auto_route import session_hash, route_log, request_features
@@ -1849,7 +2030,10 @@ class GatewayHandler(LocalOnlyMixin, BaseHTTPRequestHandler):
                                 "type": "empty_response", "request_id": getattr(self, "_request_id", "")}}
         status = 503 if str((result.get("error") or {}).get("type")) in (
             "all_routes_unavailable", "empty_response") else (400 if "error" in result else 200)
-        self._json(result, status)
+        if stream and status == 200:
+            self._send_openai_sse(result)
+        else:
+            self._json(result, status)
 
 
 def main(argv: list[str] | None = None) -> int:

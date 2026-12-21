@@ -66,7 +66,7 @@ import urllib.request
 import urllib.parse
 import uuid
 from contextlib import closing, contextmanager
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 
 DEFAULT_ENDPOINT = "https://copilot.tencent.com"
 INTL_ENDPOINT = "https://www.workbuddy.ai"
@@ -1900,7 +1900,10 @@ def emit(out, action):
     for value in _sensitive_values:
         payload = payload.replace(value, "[REDACTED]")
     is_error = isinstance(out, dict) and out.get("result") == "ERROR"
-    if not str(action).startswith("silent"):
+    # growth 会真实领到 Buddy/任务积分，必须落盘，否则 signin_gains 统计漏算
+    # （手动补领的 +300 不进面板）。它和 silent 一样：print 之后继续写日志。
+    write_log = str(action).startswith("silent") or action == "growth"
+    if not write_log:
         try:
             print(payload)
             if not is_error:
@@ -1918,6 +1921,28 @@ def emit(out, action):
             return
         except Exception:
             continue
+
+
+def _emit_account_row(out, label, action):
+    """逐账号即时写一条单账号日志行，供面板在任务中断时也能看到已完成的收益。
+
+    只取统计需要的字段：uid_hint/report/growth/result。signin_gains 对单账号行按
+    (日期, uid) 去重，末尾汇总行也按同样 key，二者不会重复计数。
+    """
+    if not isinstance(out, dict):
+        return
+    row = {
+        "uid_hint": out.get("uid_hint") or "",
+        "account": label or "",
+        "result": out.get("result"),
+        "report": out.get("report"),
+        "growth": out.get("growth"),
+        "growth_result": out.get("growth_result"),
+        "credits_gained": out.get("credits_gained"),
+        "needs_attention": out.get("needs_attention", False),
+        "partial": True,  # 标记这是逐账号即时行，区别于末尾汇总
+    }
+    emit(row, action)
 
 
 def _is_already_checked_in(cbody):
@@ -2015,6 +2040,21 @@ def _first_buddy_event(uid, nickname):
     }
 
 
+def _needs_conversation(body, code):
+    """服务端是否因"至少一次会话"前置未完成而拒绝领取首只 Buddy。
+
+    /buddy/first 会返回 HTTP 400 + "first_buddy task not completed yet
+    (need at least one conversation)"。只对这个特定前置做重试，其余业务拒绝
+    （活动结束、已有实例等）保持原样，避免无意义重试。
+    """
+    if code in (401, 403) or 200 <= code < 300:
+        return False
+    msg = str(dig(body, "msg") or dig(body, "message") or "") if isinstance(body, dict) else str(body or "")
+    low = msg.lower()
+    return "at least one conversation" in low or (
+        "first_buddy" in low and "not completed" in low)
+
+
 def ensure_first_buddy(headers, endpoint):
     """确保账号存在 Buddy 实例；无 Buddy 时走官方链路领首只。
 
@@ -2054,13 +2094,36 @@ def ensure_first_buddy(headers, endpoint):
                 return code, body
         return code, body
 
-    try:
-        # 2) 上报行为事件：服务端据此放行 agreement/first
+    # 新号首跑必踩的坑：上报 chat_request_send 后服务端要把"至少一次会话"记成
+    # first_buddy 完成，存在入库延迟。旧代码只等 1s 就领，结果每个新号都要等到下一轮
+    # 定时任务再跑才成功。这里只在"会话前置未完成"时重新上报事件并重试，其余拒绝
+    # 立即返回。等待是墙钟时间、不计入网络预算（与 3-7 点签到窗口一致）。
+    # 实测新号上报事件后服务端入库要 ~2 分钟（16:22 首跑失败、16:24 再跑成功），
+    # 5 秒 × 3 次的窗口太短。改成 6 次 × 25s ≈ 2.5 分钟，覆盖入库延迟；
+    # 等待不计入网络预算，不会挤占其它账号的时间片。
+    _CONV_ATTEMPTS = 7          # 首次 + 最多 6 次重试
+    _CONV_DELAY = 25            # 每次重试前等服务端入库（秒）
+
+    def _report_conversation():
         ev_headers = dict(headers)
         ev_headers["Origin"] = "https://www.codebuddy.cn"
         ev_headers["Referer"] = "https://www.codebuddy.cn/"
         post(REPORT_BASE + "/v2/report", ev_headers, [_first_buddy_event(uid, "")])
-        time.sleep(1)
+
+    def _sleep_no_budget(seconds):
+        """等待服务端入库属于墙钟时间，不计入网络预算，避免多账号轮转被 DEFERRED。"""
+        old_start, budget_seconds = _budget_snapshot()
+        t0 = time.monotonic()
+        time.sleep(seconds)
+        elapsed = time.monotonic() - t0
+        # _started_at 为 None 表示预算时钟未启动（如单测直接调用），无需推进。
+        _budget_restore((old_start + elapsed if old_start is not None else None,
+                         budget_seconds))
+
+    try:
+        # 2) 上报行为事件：服务端据此放行 agreement/first
+        _report_conversation()
+        _sleep_no_budget(1)
         # 3) 同意协议
         acode, abody = _post_growth("/buddy/agreement", {"agree": True})
         if acode in (401, 403):
@@ -2070,20 +2133,26 @@ def ensure_first_buddy(headers, endpoint):
                 dig(abody, "msg") or _http_label(acode)), failed=True,
                 hard=_is_hard_failure(acode))
             return result
-        time.sleep(1)
-        # 4) 领取首只 Buddy
-        fcode, fbody = _post_growth("/buddy/first", {})
-        if fcode in (401, 403):
-            return result
-        if _api_success(fcode, fbody):
-            credit = as_int(dig(fbody, "credit"))
-            energy = as_int(dig(fbody, "energy"))
-            result.update(gained=credit, ok=True,
-                          msg="领首只 Buddy：+%s 积分 +%s 能量" % (credit, energy))
-        else:
-            result.update(msg="首只 Buddy 领取失败：%s" % (
-                dig(fbody, "msg") or _http_label(fcode)), failed=True,
-                hard=_is_hard_failure(fcode))
+        _sleep_no_budget(1)
+        # 4) 领取首只 Buddy；若会话前置尚未入库，重新上报并等待后重试。
+        for attempt in range(_CONV_ATTEMPTS):
+            fcode, fbody = _post_growth("/buddy/first", {})
+            if fcode in (401, 403):
+                return result
+            if _api_success(fcode, fbody):
+                credit = as_int(dig(fbody, "credit"))
+                energy = as_int(dig(fbody, "energy"))
+                result.update(gained=credit, ok=True,
+                              msg="领首只 Buddy：+%s 积分 +%s 能量" % (credit, energy))
+                break
+            if not _needs_conversation(fbody, fcode) or attempt == _CONV_ATTEMPTS - 1:
+                result.update(msg="首只 Buddy 领取失败：%s" % (
+                    dig(fbody, "msg") or _http_label(fcode)), failed=True,
+                    hard=_is_hard_failure(fcode))
+                break
+            _sleep_no_budget(_CONV_DELAY)
+            _report_conversation()
+            _sleep_no_budget(1)
     except Exception as e:
         result.update(msg="首只 Buddy 异常（%s: %s）" % (type(e).__name__, e),
                       failed=True, hard=True)
@@ -3023,6 +3092,37 @@ def _run_one_account(action, auth_file, label=None, entry=None):
     return code, out, quiet, steps
 
 
+def _account_slot_offset(uid):
+    """按 (uid, 当天日期) 算当天固定的分散秒数（0–4h），用于 03:00–07:00 窗口。"""
+    import hashlib as _hl
+    day = datetime.now().astimezone().strftime("%Y-%m-%d")
+    seed = "%s|%s" % (uid or "", day)
+    # sha256 取前 8 位做稳定伪随机，不碰全局 random 状态；同一天同一账号时刻固定。
+    frac = int(_hl.sha256(seed.encode("utf-8")).hexdigest()[:8], 16) / 0xFFFFFFFF
+    return frac * 4 * 3600
+
+
+def _wait_until_account_slot(uid):
+    """把账号签到时间分散到每天 03:00–07:00：等该 uid 当天算出的随机时刻。
+
+    只在签到任务的 silent 模式启用（WORKBUDDY_SIGNIN_WINDOW=0 可关闭，供补签/
+    面板手动签到立即执行）。等待是墙钟时间，不消耗网络请求预算：到点后把预算时钟
+    重置，避免 4 小时等待被误判成预算耗尽。
+    """
+    if os.environ.get("WORKBUDDY_SIGNIN_WINDOW", "1") == "0":
+        return
+    now = datetime.now().astimezone()
+    base = now.replace(hour=3, minute=0, second=0, microsecond=0)
+    target = base + timedelta(seconds=_account_slot_offset(uid))
+    delay = (target - now).total_seconds()
+    if delay <= 0:
+        return
+    time.sleep(delay)
+    # 等待不计入网络预算：把预算时钟推到现在。
+    global _started_at
+    _started_at = time.monotonic()
+
+
 def _run_rotation(action, contexts, warnings):
     """多账号串行：一个账号跑完再切下一个；单个账号失败不中断其余账号。
 
@@ -3031,6 +3131,13 @@ def _run_rotation(action, contexts, warnings):
     剩下的账号记 DEFERRED 留给下一轮——
     绝不能让定时任务跑穿 ExecutionTimeLimit 被系统强杀，那样连日志都写不出来。
     """
+    # 签到任务按各账号当天的随机时刻排序执行（03:00–07:00 窗口内），
+    # 这样循环顺序等待时每个账号正好在自己的时刻签到，不会被前一个账号延后。
+    if action == "silent" and os.environ.get("WORKBUDDY_SIGNIN_WINDOW", "1") != "0":
+        contexts = sorted(
+            contexts,
+            key=lambda c: _account_slot_offset(str(c[2].get("uid")) if c[2] else ""),
+        )
     total = len(contexts)
     results = []
     overall = 0
@@ -3047,6 +3154,14 @@ def _run_rotation(action, contexts, warnings):
                     time.sleep(gap + random.uniform(0, 50))
             except Exception:
                 pass
+        # 把每个账号的签到时间分散到 03:00–07:00（只在签到 silent 任务启用）。
+        if action == "silent" and entry and entry.get("uid"):
+            _wait_until_account_slot(str(entry["uid"]))
+            # 等待是墙钟时间、不计入网络预算：_wait_until_account_slot 内部已把
+            # _started_at 推到现在，这里同步刷新 total_state，否则下面 finally 的
+            # _budget_restore(total_state) 会把旧时钟恢复回来，让等待时长被算进预算，
+            # 几个账号后预算耗尽、剩下的全 DEFERRED（2026-12-21 只签 4 个的根因）。
+            total_state = _budget_snapshot()
         remaining = _budget_left()
         if remaining < ACCOUNT_MIN_SLICE:
             for rest_label, _, _ in contexts[index:]:
@@ -3068,6 +3183,11 @@ def _run_rotation(action, contexts, warnings):
         if code != 0:
             overall = 1
         credits += as_int(out.get("credits_gained"), 0)
+        # 逐账号即时落盘：原来只在全部账号跑完后写一条汇总，进程若被任务时限强杀，
+        # 已签到账号的收益也会随汇总一起丢失（面板显示今日收益 0）。这里每跑完一个
+        # 账号就写一行单账号日志；signin_gains 按 (日期, uid) 去重，与末尾汇总不双算。
+        if action not in POLL_ACTIONS:
+            _emit_account_row(out, label, action)
         row = {"account": label or "客户端当前登录", "result": out.get("result"),
                "code": code, "report": out.get("report")}
         if out.get("uid_hint"):

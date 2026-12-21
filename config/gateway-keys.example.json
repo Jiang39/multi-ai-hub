@@ -1,0 +1,16 @@
+{
+  "enabled": true,
+  "_comment": "复制为 gateway-keys.json 后生效。models 为该 key 允许使用的模型列表（填 Claude 假名或统一别名皆可）；null 或空数组表示不限制。客户端用 Authorization: Bearer <key> 或 x-api-key 传入。",
+  "keys": [
+    {
+      "name": "home-iphone",
+      "key": "replace-with-a-long-random-key-1",
+      "models": ["claude-opus-1", "claude-sonnet-1", "claude-haiku-2"]
+    },
+    {
+      "name": "home-ipad-unrestricted",
+      "key": "replace-with-a-long-random-key-2",
+      "models": null
+    }
+  ]
+}

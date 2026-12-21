@@ -22,6 +22,25 @@ SIGNIN_LOG = DATA_DIR / "signin.jsonl"
 LIMITS_FILE = DATA_DIR / "limits.json"
 STATUS_FILE = DATA_DIR / "status.json"
 ALIASES_FILE = DATA_DIR / "aliases.json"
+# 已删账号黑名单：删号时登记，统计（消耗/收益）像暂停账号一样 exclude。
+# 不删日志原文，保留审计；只在汇总口径剔除该号的历史流水。
+DELETED_ACCOUNTS_FILE = DATA_DIR / "deleted-accounts.json"
+
+
+def _deleted_identifiers() -> set[str]:
+    """已删除账号的 uid 集合（含短 uid，供日志前缀匹配）。"""
+    try:
+        data = read_json(DELETED_ACCOUNTS_FILE, {})
+        ids = data.get("accounts") if isinstance(data, dict) else data
+        return {str(x).strip().lower() for x in (ids or []) if str(x).strip()}
+    except Exception:
+        return set()
+
+
+def _flow_of(per: dict, label: str) -> dict:
+    """按卡片 label 取当日收支；国际号 label 带「[国际] 」前缀，统计 key 没有。"""
+    key = str(label or "")
+    return per.get(key) or per.get(key.replace("[国际] ", "")) or {}
 
 
 def wb_module() -> Any:
@@ -127,7 +146,7 @@ class HubService:
                     or _label == str(x).lower() for x in priority_accounts())
             except Exception:
                 row["priority"] = False
-            flow = per_acct.get(acct.label) or {}
+            flow = _flow_of(per_acct, acct.label)
             row["gained_today"] = flow.get("gained", 0.0)
             row["spent_today"] = flow.get("spent", 0.0)
             rows.append(row)
@@ -260,7 +279,7 @@ class HubService:
         except Exception:
             row["priority"] = False
         try:
-            flow = wb_module().per_account_today().get(acct.label) or {}
+            flow = _flow_of(wb_module().per_account_today(), acct.label)
             row["gained_today"] = flow.get("gained", 0.0)
             row["spent_today"] = flow.get("spent", 0.0)
         except Exception:
@@ -270,11 +289,17 @@ class HubService:
 
     @staticmethod
     def _paused_identifiers() -> set[str]:
-        """暂停反代的账号标识：汇总统计要剔除，单账号卡片仍显示自己的收支。"""
+        """汇总统计要剔除的账号标识：暂停反代的 + 已删除的。
+
+        单账号卡片仍显示自己的收支；这里只影响 usage/gains 汇总口径。
+        已删账号虽然不在池里，但其历史消耗/收益流水还在日志中，按用户口径
+        （删号即剔除历史）和暂停号一并排除。
+        """
         try:
-            return set(paused_accounts())
+            out = set(paused_accounts())
         except Exception:
-            return set()
+            out = set()
+        return out | _deleted_identifiers()
 
     def today_gains(self) -> dict[str, Any]:
         """今日签到收益 = WorkBuddy 签到日志（signin.log）+ 面板签到脚本日志。
@@ -610,3 +635,164 @@ def set_account_paused(identifier: str, paused: bool) -> dict[str, Any]:
     write_json(_wn.GW_CONFIG, cfg, backup=True)
     return {"ok": True, "pausedAccounts": cur,
             "paused": paused, "identifier": ident}
+
+
+def delete_account(identifier: str) -> dict[str, Any]:
+    """彻底删除一个账号：签到解绑 + 网关池 + 优先/暂停名单 + 别名 + 健康状态。
+
+    identifier 用面板行的完整 uid（面板传 r.uid）。按 uid 匹配而不是昵称，避免
+    同名账号误删。解绑复用 signin.unbind_account 的原子回滚逻辑；其余清理失败只
+    记录警告，不回滚已完成解绑（账号已不再参与签到/路由是主要目标）。
+    """
+    from pathlib import Path
+    from . import workbuddy_native as _wn
+    from . import health_probe as _hp
+
+    ident = str(identifier or "").strip()
+    if not ident:
+        return {"ok": False, "error": "缺少账号标识"}
+    key = ident.lower()
+    short = ident[:8]
+    warnings: list[str] = []
+
+    # 1) 签到注册表解绑（含凭据副本删除，失败时保留绑定）
+    # 按文件路径加载，避免 sys.modules 里存在同名 signin 模块时拿到错误对象。
+    import importlib.util as _ilu
+    root = Path(__file__).resolve().parent.parent
+    signin_script = root / "signin" / "signin.py"
+    try:
+        _spec = _ilu.spec_from_file_location("_wb_signin_for_delete", signin_script)
+        _signin = _ilu.module_from_spec(_spec)
+        _spec.loader.exec_module(_signin)
+        reg = _signin.load_registry()
+        name = next((str(a.get("name") or "") for a in reg["accounts"]
+                     if str(a.get("uid") or "").lower() == key), None)
+        if name is None:
+            warnings.append("签到注册表里没有该账号（可能已解绑）")
+        else:
+            _signin.unbind_account(name)
+    except Exception as exc:
+        return {"ok": False, "error": "签到解绑失败：%s: %s" % (type(exc).__name__, str(exc)[:120]),
+                "warnings": warnings}
+
+    # 注册表和池文件都找不到该 uid：账号不存在。不能返回 ok=true（否则前端弹
+    # "已删除"但账号仍在面板，看起来像 bug）。注册表没绑定但池文件还在的半状态
+    # 仍继续清理。
+    pool_dir_check = _wn.POOL_DIR / "pool"
+    has_pool = (pool_dir_check / f"pool-{short}.info").exists() or bool(
+        list(pool_dir_check.glob(f"pool-{short}.info.bak*")))
+    if name is None and not has_pool:
+        return {"ok": False, "error": "找不到该账号（UID 不存在或已被删除）",
+                "warnings": warnings}
+
+    # 2) 网关池文件（含备份）：_wn.POOL_DIR 是 runtime 根，池文件在 runtime/pool 下
+    try:
+        pool_dir = _wn.POOL_DIR / "pool"
+        removed_pool = False
+        for p in [pool_dir / f"pool-{short}.info"] + sorted(pool_dir.glob(f"pool-{short}.info.bak*")):
+            try:
+                p.unlink(missing_ok=True)
+                removed_pool = True
+            except OSError:
+                warnings.append("池文件无法删除：%s" % p.name)
+        if not removed_pool:
+            warnings.append("没有找到网关池文件")
+    except Exception as exc:
+        warnings.append("清理网关池失败：%s" % type(exc).__name__)
+
+    # 3) 优先/暂停名单（按 uid 或前缀匹配，与 set_account_paused 口径一致）
+    try:
+        cfg = read_json(_wn.GW_CONFIG, {})
+        def matches(entry: str) -> bool:
+            e = str(entry).lower()
+            return (e == key or key.startswith(e) or e.startswith(short.lower())
+                    or short.lower().startswith(e))
+        for field in ("priorityAccounts", "pausedAccounts"):
+            cur = [str(x) for x in (cfg.get(field) or []) if isinstance(x, str) and x.strip()]
+            cfg[field] = [x for x in cur if not matches(x)]
+        # extraFiles 是网关 _scan() 实际扫描的池文件白名单。删了池文件本体但没清这里，
+        # 列表会持续变脏，下次 add_account 排序时又把死路径写回。按池文件名匹配，
+        # 只移除指向该 uid 的条目，别误删目录或其它账号。
+        accounts = cfg.get("accounts")
+        if isinstance(accounts, dict):
+            extra = list(accounts.get("extraFiles") or [])
+            pool_name = "pool-%s.info" % short.lower()
+            kept = [x for x in extra
+                    if pool_name not in Path(str(x)).name.lower()]
+            accounts["extraFiles"] = kept
+        write_json(_wn.GW_CONFIG, cfg, backup=True)
+    except Exception as exc:
+        warnings.append("清理优先/暂停名单失败：%s" % type(exc).__name__)
+
+    # 4) 别名（data/aliases.json，键形如 workbuddy:<uid> 或纯 uid/前缀）
+    try:
+        aliases_path = DATA_DIR / "aliases.json"
+        aliases = read_json(aliases_path, {})
+        if isinstance(aliases, dict):
+            keep = {k: v for k, v in aliases.items()
+                    if key not in str(k).lower() and short.lower() not in str(k).lower()}
+            if len(keep) != len(aliases):
+                write_json(aliases_path, keep, backup=True)
+    except Exception as exc:
+        warnings.append("清理别名失败：%s" % type(exc).__name__)
+
+    # 5) 健康探测与吊销状态：AT 探测结果（uid 键） + 刷新令牌状态（rt:uid 键）
+    try:
+        _hp.clear_account_state(ident)  # 清 rt:uid
+        with _hp._lock:
+            _hp._cache.pop(ident, None)
+            try:
+                data = read_json(_hp.STATE_FILE, {})
+                if isinstance(data, dict):
+                    data.pop(ident, None)
+                    write_json(_hp.STATE_FILE, data, backup=True)
+            except (OSError, ValueError):
+                pass
+    except Exception as exc:
+        warnings.append("清理健康状态失败：%s" % type(exc).__name__)
+
+    # 5b) 额度快照（data/credits-history.json，键形如 workbuddy:<uid>）：不清掉的话
+    # 额度总览/历史曲线会继续带着已删账号的余额，用户看起来像「没删干净」。
+    try:
+        hist = read_json(SNAPSHOT_FILE, {})
+        changed = False
+        if isinstance(hist, dict):
+            for day, slot in list(hist.items()):
+                if isinstance(slot, dict):
+                    for k in list(slot):
+                        if key in str(k).lower() or short.lower() in str(k).lower():
+                            slot.pop(k, None)
+                            changed = True
+        if changed:
+            write_json(SNAPSHOT_FILE, hist, backup=True)
+    except Exception as exc:
+        warnings.append("清理额度快照失败：%s" % type(exc).__name__)
+
+    # 5c) 登记已删账号黑名单：统计（消耗/收益）按暂停号同口径剔除该号历史流水。
+    # 存完整 uid + 短 uid：日志里 account= 可能是短 uid，而已删号不在池里、别名
+    # 映射查不到它，必须把短 uid 也记下来才能被 _is_excluded 的前缀匹配命中。
+    try:
+        deleted = read_json(DELETED_ACCOUNTS_FILE, {})
+        ids = list(deleted.get("accounts") or []) if isinstance(deleted, dict) else list(deleted)
+        merged = {str(x).strip().lower() for x in ids if str(x).strip()}
+        merged.update((key, short.lower()))
+        write_json(DELETED_ACCOUNTS_FILE, {"accounts": sorted(merged)}, backup=True)
+    except Exception as exc:
+        warnings.append("登记已删账号失败：%s" % type(exc).__name__)
+
+    # 6) 让网关/面板立即不再看到该账号：清账号扫描缓存与日志缓存
+    try:
+        _wn.POOL.scanned_at = 0
+    except Exception:
+        pass
+    try:
+        from hub import GatewayHandler
+        with GatewayHandler._logged_cache_lock:
+            GatewayHandler._logged_cache = None
+    except Exception:
+        pass
+
+    return {"ok": True, "uid": ident, "name": name,
+            "warnings": warnings,
+            "report": "已删除账号%s，签到解绑、网关池、优先/暂停、别名、健康状态均已清理"
+                      % ("「%s」" % name if name else "")}

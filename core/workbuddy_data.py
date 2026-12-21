@@ -362,6 +362,24 @@ def _load_account_aliases() -> None:
         _ALIASES_KEY = key
 
 
+# usage_stats 的日志解析缓存：三个网关日志共 13MB，每次面板刷新都重解析约 0.6s。
+# 结果依赖日志内容、排除集、当天日期，以及别名映射的源文件（pool 文件/签到快照，
+# 用于把昵称映射成 uid 过滤暂停账号）。按这些文件的签名缓存；任一变化即失效。
+_USAGE_STATS_CACHE: dict[tuple, dict] = {}
+
+
+def _gateway_log_signature() -> tuple:
+    sig = []
+    for name in ("gateway.log", "gateway.log.1", "gateway.log.2"):
+        p = POOL_DIR / name
+        try:
+            st = p.stat()
+            sig.append((st.st_size, st.st_mtime_ns))
+        except OSError:
+            sig.append(None)
+    return tuple(sig)
+
+
 def usage_stats(exclude: set[str] | list[str] | None = None) -> dict:
     """从网关日志统计每日积分消耗，按本地时区 UTC+8 归日。
 
@@ -373,6 +391,14 @@ def usage_stats(exclude: set[str] | list[str] | None = None) -> dict:
     import re
     from datetime import date, timedelta, timezone
     from decimal import Decimal
+
+    _key = (tuple(sorted(str(x).lower() for x in (exclude or ()))),
+            _gateway_log_signature(),
+            _aliases_source_key(),  # 别名映射变化会改变暂停账号的过滤结果
+            datetime.now(timezone(timedelta(hours=8))).date().isoformat())
+    _cached = _USAGE_STATS_CACHE.get(_key)
+    if _cached is not None:
+        return {k: (dict(v) if isinstance(v, dict) else v) for k, v in _cached.items()}
 
     local_tz = timezone(timedelta(hours=8))
     excluded = _excluded_accounts(exclude)
@@ -422,7 +448,7 @@ def usage_stats(exclude: set[str] | list[str] | None = None) -> dict:
 
     last7 = window(7)
     last30 = window(30)
-    return {
+    _result = {
         "today": money(by_day.get(today.isoformat(), Decimal(0))),
         "last7": last7,
         "last30": last30,
@@ -430,6 +456,11 @@ def usage_stats(exclude: set[str] | list[str] | None = None) -> dict:
         "since": min(by_day) if by_day else None,
         "log_total": money(sum(by_day.values(), Decimal(0))),
     }
+    # 只保留最近 4 个签名，避免日志频繁滚动/排除集多变时缓存无限增长。
+    if len(_USAGE_STATS_CACHE) >= 4:
+        _USAGE_STATS_CACHE.clear()
+    _USAGE_STATS_CACHE[_key] = _result
+    return {k: (dict(v) if isinstance(v, dict) else v) for k, v in _result.items()}
 
 
 def signin_gains(exclude: set[str] | list[str] | None = None) -> dict:
@@ -453,12 +484,44 @@ def signin_gains(exclude: set[str] | list[str] | None = None) -> dict:
     per: dict[tuple[str, str], dict[str, int]] = {}
     by_day: dict[str, Decimal] = {}
 
-    def parse_report(report: str, slot: dict[str, int]) -> None:
-        """解析一轮汇报：签到分当天取 max，礼物/任务/连登兑换按轮累加。"""
+    # _canon 依赖别名表；_excluded_accounts 只在 exclude 非空时才加载，这里无条件加载。
+    _load_account_aliases()
+
+    def _canon(name: str, account: str = "", uid: str = "") -> str:
+        """把账号名 / uid_hint(带…) / 完整 uid 归一到完整 uid，避免同一账号拆成多个 slot。
+
+        单账号行（_emit_account_row）用 uid_hint="8 位…"、补录用 account=账号名、
+        汇总行用 uid=完整 uid；三种写法指向同一账号时必须合并，否则同一天的签到分
+        会被重复计一次（面板 gains_today 虚高约一倍）。
+        """
+        for raw in (uid, name, account):
+            s = str(raw or "").strip().replace("…", "")
+            if not s:
+                continue
+            hit = _account_aliases.get(s)
+            if hit:
+                return sorted(hit)[0]
+            # uid_hint 截断到 8 位前缀再查一次
+            if len(s) >= 8:
+                hit = _account_aliases.get(s[:8])
+                if hit:
+                    return sorted(hit)[0]
+        return str(name or account or "?")
+
+    def parse_report(report: str, slot: dict[str, int], with_extra: bool = True) -> None:
+        """解析一轮汇报：签到分当天取 max，礼物/任务/连登兑换按轮累加。
+
+        with_extra=False 用于 ALL 汇总行：silent 模式每个账号既写逐账号行、又在末尾
+        ALL 汇总里重复写一份，汇总行的 extra 只在没有逐账号行时才计入（见下方
+        single_row_slots），否则同一笔旅行礼物被双算（同一天 Buddy 多次往返领取
+        相同金额也是多笔，不能靠 report 文本去重）。
+        """
         claimed = re.findall(r"成功领取\s*(\d+)\s*积分", report)
         today = re.findall(r"今日\s*\+(\d+)", report)
         checkin = max([int(x) for x in (claimed + today)] or [0])
         slot["checkin"] = max(slot["checkin"], checkin)
+        if not with_extra:
+            return
         gifts = sum(int(x) for x in re.findall(r"领旅行礼物\s*\+(\d+)", report))
         tasks = sum(int(x) for x in re.findall(r"\+credit(\d+)", report))
         # 首只 Buddy：补建成功文案「领首只 Buddy：+300 积分 +8 能量」
@@ -472,6 +535,24 @@ def signin_gains(exclude: set[str] | list[str] | None = None) -> dict:
             lines = path.read_text(encoding="utf-8", errors="ignore").splitlines()
         except OSError:
             lines = []
+        # 预扫描：记录哪些 (day, canon_name) 当天已有逐账号行。ALL 汇总行是这些行的
+        # 汇总，extra 只从逐账号行取；只有汇总行（老日志）时仍从汇总行取。
+        single_row_slots: set[tuple[str, str]] = set()
+        for line in lines:
+            idx = line.find("] ")
+            if idx < 0:
+                continue
+            try:
+                stamp = datetime.strptime(line[1:idx], "%Y-%m-%d %H:%M:%S")
+                payload = json.loads(line[idx + 2:])
+            except (ValueError, json.JSONDecodeError):
+                continue
+            if payload.get("accounts"):
+                continue
+            account = str(payload.get("account") or "")
+            uid = str(payload.get("uid") or "")
+            nm = _canon(str(payload.get("uid_hint") or account or uid or "?"), account, uid)
+            single_row_slots.add((stamp.date().isoformat(), nm))
         for line in lines:
             idx = line.find("] ")
             if idx < 0:
@@ -486,9 +567,10 @@ def signin_gains(exclude: set[str] | list[str] | None = None) -> dict:
             if not accounts:
                 # 单账号格式（silent --account）：用账号名/uid 做 key，按 uid 去重。
                 # 不用 credits_gained（会把未到账任务奖励算进去，虚高）。
-                name = str(payload.get("uid") or payload.get("uid_hint") or
-                           payload.get("account") or "?")
-                keys = (name, str(payload.get("account") or ""), str(payload.get("uid") or ""))
+                account = str(payload.get("account") or "")
+                uid = str(payload.get("uid") or "")
+                name = _canon(str(payload.get("uid_hint") or account or uid or "?"), account, uid)
+                keys = (name, account, uid, str(payload.get("uid_hint") or ""))
                 if any(_is_excluded(k, excluded) for k in keys):
                     continue
                 slot = per.setdefault((day, name), {"checkin": 0, "extra": 0})
@@ -505,17 +587,21 @@ def signin_gains(exclude: set[str] | list[str] | None = None) -> dict:
                 if not isinstance(account, dict):
                     continue
                 # 用 uid 做 key：名字可变（备注/重绑），uid 才是账号唯一标识
-                name = str(account.get("uid") or account.get("account") or "?")
-                keys = (name, str(account.get("account") or ""), str(account.get("uid") or ""))
+                acct_name = str(account.get("account") or "")
+                acct_uid = str(account.get("uid") or "")
+                name = _canon(acct_uid or acct_name, acct_name, acct_uid)
+                keys = (name, acct_name, acct_uid)
                 if any(_is_excluded(k, excluded) for k in keys):
                     continue
                 slot = per.setdefault((day, name), {"checkin": 0, "extra": 0})
                 rep = str(account.get("report") or "")
                 growth = str(account.get("growth") or "")
-                parse_report(rep, slot)
+                # 该账号当天已有逐账号行时，ALL 汇总行只算签到分、不重复算 extra。
+                summary_extra = (day, name) not in single_row_slots
+                parse_report(rep, slot, with_extra=summary_extra)
                 if growth and not any(t in rep for t in
                                       ("领旅行礼物", "领任务奖", "领首只 Buddy", "连登兑换")):
-                    parse_report(growth, slot)
+                    parse_report(growth, slot, with_extra=summary_extra)
 
     for (day, _), vals in per.items():
         by_day[day] = by_day.get(day, Decimal(0)) + Decimal(vals["checkin"] + vals["extra"])
@@ -612,6 +698,9 @@ def _per_account_today_uncached(today: str) -> dict[str, dict[str, float]]:
             lines = SIGNIN_LOG.read_text(encoding="utf-8", errors="ignore").splitlines()
         except OSError:
             lines = []
+        # 预扫描：哪些账号当天已有逐账号行。ALL 汇总是这些行的汇总，extra 只从
+        # 逐账号行取；否则同一笔旅行礼物会被逐账号行 + 汇总行各算一次（卡片虚高）。
+        single_row_slots: set[str] = set()
         for line in lines:
             idx = line.find("] ")
             if idx < 0:
@@ -626,10 +715,32 @@ def _per_account_today_uncached(today: str) -> dict[str, dict[str, float]]:
                 payload = json.loads(line[idx + 2:])
             except (ValueError, json.JSONDecodeError):
                 continue
-            for acct in (payload.get("accounts") or []):
+            if payload.get("accounts"):
+                continue
+            raw = str(payload.get("account") or payload.get("uid_hint") or payload.get("uid") or "").strip()
+            if raw:
+                single_row_slots.add(label_of(raw))
+        for line in lines:
+            idx = line.find("] ")
+            if idx < 0:
+                continue
+            try:
+                stamp = datetime.strptime(line[1:idx], "%Y-%m-%d %H:%M:%S")
+            except ValueError:
+                continue
+            if stamp.date().isoformat() != today:
+                continue
+            try:
+                payload = json.loads(line[idx + 2:])
+            except (ValueError, json.JSONDecodeError):
+                continue
+            # 单账号行（_emit_account_row / 补签补录）没有 accounts 数组，也要计入卡片，
+            # 否则逐账号落盘/补签的收益只在 signin_gains 汇总里看得到、卡片却是 0。
+            accts = payload.get("accounts") or ([payload] if not payload.get("result") == "ERROR" else [])
+            for acct in accts:
                 if not isinstance(acct, dict):
                     continue
-                raw_name = str(acct.get("account") or acct.get("uid") or "").strip()
+                raw_name = str(acct.get("account") or acct.get("uid_hint") or acct.get("uid") or "").strip()
                 if not raw_name:
                     continue
                 name = label_of(raw_name)
@@ -646,6 +757,9 @@ def _per_account_today_uncached(today: str) -> dict[str, dict[str, float]]:
                                   ("领旅行礼物", "领任务奖", "领首只 Buddy", "连登兑换")):
                     growth = ""
                 text = report + growth
+                # ALL 汇总行是逐账号行的汇总：该账号当天已有逐账号行时，汇总行不重复累加 extra。
+                if payload.get("accounts") and name in single_row_slots:
+                    continue
                 gifts = sum(int(x) for x in re.findall(r"领旅行礼物\s*\+(\d+)", text))
                 tasks = sum(int(x) for x in re.findall(r"\+credit(\d+)", text))
                 first_buddy = sum(int(x) for x in re.findall(
@@ -1051,7 +1165,12 @@ def model_usage() -> dict:
 
     now_ts = _dt.now().timestamp()
     model_status = []
-    for model in watching:
+    # 限流矩阵覆盖所有出现过的模型：日志里有 429/请求统计的模型 + 网关实时冷却里的
+    # 模型 + 原有 watching。原来只写死两个模型，kimi/glm 等的限流在面板上完全看不到。
+    watched_models = sorted(set(watching)
+                            | set(totals)
+                            | {str(k).split("|", 1)[-1] for k in live_models})
+    for model in watched_models:
         fs = fslot(model)
         cells = []
         for acct in sorted(accounts):

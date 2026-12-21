@@ -15,6 +15,9 @@ setup-tasks-admin.ps1
 config/workbuddy-gateway.json
 config/workbuddy-gateway.json.bak
 !config/workbuddy-gateway.example.json
+config/gateway-keys.json
+!config/gateway-keys.example.json
+config/gateway-keys.json.bak
 config/auto-route.json
 !config/auto-route.example.json
 config/versions.json
