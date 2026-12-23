@@ -286,6 +286,31 @@ def _dispatch_platform_model(svc: HubService, model: str, req: dict[str, Any]) -
 
 
 
+def openai_error_status(result: Any) -> int:
+    """OpenAI 端点错误 → HTTP 状态码。
+
+    限流/账号受限回 429（客户端据此退避），服务不可用/空响应回 503，
+    上游或网络错误回 502；只有明确的参数/认证错误才回 400。
+    全部压成 400 会让客户端无限重试坏请求、且丢失退避信号。
+    """
+    if not isinstance(result, dict) or "error" not in result:
+        return 200
+    err = result.get("error") or {}
+    if not isinstance(err, dict):
+        return 400
+    etype = str(err.get("type") or "")
+    declared = err.get("status")
+    if etype in ("rate_limit_error", "overloaded_error") or declared == 429:
+        return 429
+    if etype in ("all_routes_unavailable", "empty_response"):
+        return 503
+    if etype in ("upstream_error", "api_error"):
+        return 502
+    if isinstance(declared, int) and not isinstance(declared, bool) and 400 <= declared < 600:
+        return declared
+    return 400
+
+
 def utf8_stdout() -> None:
     for stream in (sys.stdout, sys.stderr):
         try:
@@ -685,6 +710,12 @@ PAGE = r"""<!DOCTYPE html>
   .badge.ok { background:rgba(52,211,153,.12); color:var(--ok); }
   .badge.warn { background:rgba(251,191,36,.12); color:var(--warn); }
   .badge.hot { background:rgba(248,113,113,.12); color:var(--hot); }
+  .acct-badge { display:inline-flex; align-items:center; gap:4px; padding:2px 6px; border-radius:5px; font-size:10px; font-weight:600; margin-left:6px; vertical-align:middle; white-space:nowrap; }
+  .acct-badge.ok { background:rgba(52,211,153,.12); color:var(--ok); }
+  .acct-badge.warn { background:rgba(251,191,36,.12); color:var(--warn); }
+  .acct-badge.hot { background:rgba(248,113,113,.12); color:var(--hot); }
+  .acct-value.low { color:var(--warn); }
+  .acct-value.critical { color:var(--hot); }
   .dot { width:6px; height:6px; border-radius:50%; background:currentColor; flex-shrink:0; box-shadow:0 0 8px currentColor; }
   .recover { color:var(--hot); font-size:11px; margin-left:7px; font-variant-numeric:tabular-nums; }
   .err { color:var(--hot); font-size:12px; }
@@ -845,6 +876,7 @@ async function deleteAccount(uid, name) {
     const r = await (await fetch('/api/delete-account', {method:'POST', headers:{'content-type':'application/json'},
       body: JSON.stringify({uid})})).json();
     if (!r.ok) throw new Error(r.error || '删除失败');
+    DELETED_UIDS.add(String(uid));
     toast('已删除账号「' + label + '」' + (r.warnings && r.warnings.length ? '（部分清理有警告）' : ''));
     // 立即从本地列表移除该行，不依赖后续 load()/SSE 是否成功——否则删除后账号会
     // 因为旧缓存或刷新竞态重新出现在列表末尾。清掉 localFlags 防止再被叠加回来。
@@ -859,9 +891,9 @@ async function deleteAccount(uid, name) {
 }
 async function refreshAccount(uid, btn) {
   if (btn.disabled) return;
-  // 单账号刷新会重建整个列表，先禁用所有刷新按钮，避免并发点击时旧 DOM 引用失效。
-  const allBtns = [...document.querySelectorAll('.acct-refresh')];
-  allBtns.forEach(b => { b.disabled = true; });
+  // 只禁用被点中的按钮：单账号刷新虽然会重建列表，但新按钮是全新 DOM、
+  // onclick 会传入自身，其它账号仍可继续刷新，不必一起灰掉。
+  btn.disabled = true;
   btn.textContent = '…';
   try {
     const row = await (await fetch('/api/account/refresh', {
@@ -876,10 +908,14 @@ async function refreshAccount(uid, btn) {
     renderCredits(CACHE.overview || {accounts:[row]});
   } catch(e) {
     alert('单账号刷新失败: ' + e);
-    // DOM 未重建（失败路径）：恢复所有按钮。
-    document.querySelectorAll('.acct-refresh').forEach(b => { b.disabled = false; b.textContent = '⟳'; });
+    // DOM 未重建（失败路径）：只恢复被点中的按钮。
+    btn.disabled = false;
+    btn.textContent = '⟳';
   }
 }
+// 删除账号期间可能有旧 SSE / 缓存快照在途，记录已删 uid 以便渲染前剔除，
+// 防止刚删的号被迟到的刷新结果重新放回列表。
+const DELETED_UIDS = new Set();
 let CACHE = {localFlags: {}};  // localFlags: uid -> {paused?,priority?}，刷新期间本地切换的标记
 let FILTER = 'all';
 let toastTimer = null;
@@ -895,6 +931,21 @@ function setFilter(f) {
   document.querySelectorAll('.filter-btn').forEach(b => b.classList.toggle('on', b.dataset.filter === f));
   if (CACHE.overview) renderCredits(CACHE.overview);
 }
+// 筛选按钮带计数，不增加行高。口径严格与 matchFilter 一致（usable 需 r.ok）。
+function updateFilterCounts(rows) {
+  const counts = {all: rows.length, paused: 0, limited: 0, usable: 0};
+  rows.forEach(r => {
+    if (r.paused) { counts.paused++; return; }
+    const lim = limitedModelsOf(r).length > 0;
+    if (lim) counts.limited++;
+    else if (r.ok) counts.usable++;
+  });
+  const labels = {all:'全部', usable:'可用', limited:'限流', paused:'暂停'};
+  document.querySelectorAll('.filter-btn').forEach(b => {
+    const k = b.dataset.filter;
+    if (k && k in counts) b.textContent = labels[k] + ' ' + counts[k];
+  });
+}
 // 账号在当前筛选下是否显示。usable=未暂停且无限流；limited=有模型限流；paused=已暂停。
 function matchFilter(r) {
   if (FILTER === 'all') return true;
@@ -902,6 +953,22 @@ function matchFilter(r) {
   if (FILTER === 'limited') return !r.paused && limitedModelsOf(r).length > 0;
   if (FILTER === 'usable') return !r.paused && r.ok && limitedModelsOf(r).length === 0;
   return true;
+}
+// 账号状态徽章：一眼区分 可用/限流/暂停/吊销/失败。优先级 吊销>暂停>限流>失败>可用。
+function stateBadge(r, limited) {
+  let cls = 'ok', text = '可用';
+  if (r.health === 'revoked') { cls = 'hot'; text = '吊销'; }
+  else if (r.paused) { cls = 'warn'; text = '暂停'; }
+  else if (limited.length) { cls = 'hot'; text = '限流'; }
+  else if (!r.ok) { cls = 'hot'; text = '失败'; }
+  return `<span class="acct-badge ${cls}"><i class="dot"></i>${text}</span>`;
+}
+// 余额阈值配色：低于 100 提醒，低于 50 告警；无数值/未返回积分不着色。
+function valueClass(r) {
+  if (r.state === 'no_packages' || typeof r.remain !== 'number' || !isFinite(r.remain)) return '';
+  if (r.remain < 50) return ' critical';
+  if (r.remain < 100) return ' low';
+  return '';
 }
 function sortAccounts(rows) {
   // 顺序：未暂停优先 → 优先号排最前 → 余额从高到低
@@ -954,8 +1021,8 @@ function renderAccountRows(rows, meta) {
     const limitedLine = limited.length
       ? `<div class="acct-limited" title="限流：${limitedText}">限流：${limitedText}</div>` : '';
     const pcard = r.priority ? ' priority-card' : '';
-    if (r.health === 'revoked') return `<div class="acct${pcard} paused-row"><div class="acct-head"><div style="min-width:0"><div class="acct-name" title="${name}">${name}</div></div>${toolbar}</div><div class="err" style="margin-top:8px">登录态已吊销，请重新登录</div>${limitedLine}</div>`;
-    if (!r.ok) return `<div class="acct${pcard} paused-row"><div class="acct-head"><div style="min-width:0"><div class="acct-name" title="${name}">${name}</div></div>${toolbar}</div><div class="err" style="margin-top:8px">${r.error||'查询失败'}</div>${limitedLine}</div>`;
+    if (r.health === 'revoked') return `<div class="acct${pcard} paused-row"><div class="acct-head"><div style="min-width:0"><div class="acct-name" title="${name}">${name}${stateBadge(r, limited)}</div></div>${toolbar}</div><div class="err" style="margin-top:8px">登录态已吊销，请重新登录</div>${limitedLine}</div>`;
+    if (!r.ok) return `<div class="acct${pcard} paused-row"><div class="acct-head"><div style="min-width:0"><div class="acct-name" title="${name}">${name}${stateBadge(r, limited)}</div></div>${toolbar}</div><div class="err" style="margin-top:8px">${r.error||'查询失败'}</div>${limitedLine}</div>`;
     const hasRemain = typeof r.remain === 'number' && isFinite(r.remain);
     const hasTotal = typeof r.total === 'number' && isFinite(r.total) && r.total > 0;
     const g = Number(r.gained_today || 0), s = Number(r.spent_today || 0);
@@ -963,9 +1030,9 @@ function renderAccountRows(rows, meta) {
     let value;
     if (r.state === 'no_packages') value = '<span class="acct-value" style="font-size:13px;color:var(--muted)">— 上游未返回积分</span>';
     else if (!hasRemain) value = '<span class="acct-value" style="font-size:13px;color:var(--muted)">— 无数值接口</span>';
-    else value = `<span class="acct-value">${fmt(r.remain)}</span>${hasTotal?`<small>/${fmt(r.total)}</small>`:''}`;
+    else value = `<span class="acct-value${valueClass(r)}">${fmt(r.remain)}</span>${hasTotal?`<small>/${fmt(r.total)}</small>`:''}`;
     return `<div class="acct${pcard} ${r.paused?'paused-row':''}" title="${r.uin||r.uid||''}">
-      <div class="acct-head"><div style="min-width:0"><div class="acct-name" title="${name}${r.priority?' · 优先':''}">${name}${r.priority?' <span style="color:var(--brand)">★</span>':''}</div><div class="acct-uin">${r.uin||r.uid||''}</div></div>${toolbar}</div>
+      <div class="acct-head"><div style="min-width:0"><div class="acct-name" title="${name}${r.priority?' · 优先':''}">${name}${r.priority?' <span style="color:var(--brand)">★</span>':''}${stateBadge(r, limited)}</div><div class="acct-uin">${r.uin||r.uid||''}</div></div>${toolbar}</div>
       <div class="acct-mid">${value}${flow}</div>
       ${r.paused?'<div class="panel-note" style="color:var(--warn);margin-top:5px">已暂停反代</div>':''}
       ${limitedLine}
@@ -985,10 +1052,8 @@ function renderCredits(data) {
   document.getElementById('meta').textContent = metaText;
   const metaInline = document.getElementById('meta-inline');
   if (metaInline) metaInline.textContent = metaText;
-  const usable = ok.filter(r => limitedModelsOf(r).length === 0).length;
   document.getElementById('kpis').innerHTML = [
     ['总剩余', ok.length ? fmt(remain) : '—'],
-    ['可用账号', ok.length ? usable + ' / ' + ok.length : '—'],
   ].map(([label,value]) => `<div class="kpi"><div class="kpi-label">${label}</div><div class="kpi-value">${value}</div></div>`).join('');
   const us = CACHE.usage || u;
   document.getElementById('usage').innerHTML = [
@@ -996,6 +1061,7 @@ function renderCredits(data) {
     ['近 7 天', us.last7, us.gains_last7],
     ['近 30 天', us.last30, us.gains_last30],
   ].map(([label,spent,gain]) => `<div class="usage-card"><div class="usage-label">${label}</div><div class="usage-value">-${fmt(spent)} <span style="font-size:13px;color:var(--ok)">+${fmt(gain)}</span></div></div>`).join('');
+  updateFilterCounts(rows);
   const filtered = rows.filter(matchFilter);
   renderAccountRows(rows, FILTER === 'all' ? rows.length + ' 个账号' : filtered.length + ' / ' + rows.length + ' 个账号');
 }
@@ -1048,8 +1114,10 @@ async function loginStart() {
   loginStatus('正在向 WorkBuddy 申请授权…');
   // 在用户手势同步栈里先开一个空白窗口；异步接口返回后再写 location。
   // 若在 await 之后才 window.open()，慢接口超过浏览器的弹窗激活窗口就会被拦截。
+  // 注意：window.open 带 noopener 时按规范返回 null，拿不到句柄；
+  // 用 noreferrer 保留句柄，同时隐藏来源并让新窗口 opener 为 null（浏览器支持时）。
   let win = null;
-  try { win = window.open('', '_blank', 'noopener'); } catch(e) { /* 会被下面的备用链接兜住 */ }
+  try { win = window.open('', '_blank', 'noreferrer'); if (win) win.opener = null; } catch(e) { /* 会被下面的备用链接兜住 */ }
   try {
     const d = await (await fetch('/api/login/start',{method:'POST'})).json();
     if (d.error) { if (win) win.close(); btn.disabled = false; btn.textContent = '重试获取登录链接'; loginStatus(d.error); return; }
@@ -1060,7 +1128,7 @@ async function loginStart() {
     loginStatus('已打开官方登录页，请扫码或输入验证码；完成后会自动加入账号池。');
     fallback.href = d.url; fallback.style.display = 'inline-block';
     if (win) { try { win.location.href = d.url; } catch(e) { fallback.click(); } }
-    else window.open(d.url, '_blank', 'noopener');
+    else window.open(d.url, '_blank', 'noopener,noreferrer');
     s.timer = setInterval(() => loginPoll(s), 3000);
   } catch(e) { if (win) win.close(); btn.disabled = false; btn.textContent = '重试获取登录链接'; loginStatus('获取登录链接失败：' + e); }
 }
@@ -1135,6 +1203,10 @@ async function load(force) {
     fetch(overviewUrl,{cache:'no-store'}).then(r=>r.json()),
     fetch('/api/models',{cache:'no-store'}).then(r=>r.json()),
   ]);
+  // 刚删除的账号可能仍留在服务端旧快照里，渲染前剔除。
+  if (Array.isArray(overview.accounts)) {
+    overview.accounts = overview.accounts.filter(r => !DELETED_UIDS.has(String(r.uid)));
+  }
   // overview 已包含 usage（snapshot_credits 内复用 gains 算过一次），不再单独请求 /api/usage。
   CACHE.usage = overview.usage || CACHE.usage;
   CACHE.models = models.modelStatus || [];
@@ -1169,6 +1241,7 @@ async function manualRefresh() {
         let ev; try { ev = JSON.parse(line.slice(6)); } catch(e) { continue; }
         if (ev.error) throw new Error(ev.error);
         if (ev.row) {
+          if (DELETED_UIDS.has(String(ev.row.uid))) continue;
           const k = String(ev.row.key || ev.row.uid || ev.row.platform);
           const pos = byKey.get(k);
           const row = applyLocalFlags(ev.row);
@@ -1184,7 +1257,7 @@ async function manualRefresh() {
           const models = await (await fetch('/api/models',{cache:'no-store'})).json();
           // 用完成事件里的最终账号（含健康探测修正），没有才回退逐行收齐的 rows；
           // 再叠加 localFlags，防止刷新期间切换的暂停/优先被旧快照覆盖。
-          const accounts = (ev.accounts || rows).map(applyLocalFlags);
+          const accounts = (ev.accounts || rows).filter(r => !DELETED_UIDS.has(String(r.uid))).map(applyLocalFlags);
           CACHE.localFlags = {};
           const overview = {at: ev.at, accounts,
                             usage: ev.usage || CACHE.overview?.usage,
@@ -2028,8 +2101,7 @@ class GatewayHandler(LocalOnlyMixin, BaseHTTPRequestHandler):
                           and not result.get("choices") and not result.get("content")):
             result = {"error": {"message": "网关未返回可用结果，请稍后重试",
                                 "type": "empty_response", "request_id": getattr(self, "_request_id", "")}}
-        status = 503 if str((result.get("error") or {}).get("type")) in (
-            "all_routes_unavailable", "empty_response") else (400 if "error" in result else 200)
+        status = openai_error_status(result)
         if stream and status == 200:
             self._send_openai_sse(result)
         else:

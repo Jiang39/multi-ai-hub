@@ -65,8 +65,8 @@ python hub.py gateway --port 8899
   可在记忆判定失败时跳过重试。
 
 `config/auto-route.json` 的 `sessionSaltPersist`（默认 true）让会话哈希跨网关重启保持稳定；
-面板「路由观测」里可输入会话键主动释放 sticky 绑定。签到脚本 21:00 后对当日未签且只尝试
-过一次的账号幂等补跑一次；手动签到的真实结果由面板轮询 `/api/checkin/status` 显示。
+面板「路由观测」里可输入会话键主动释放 sticky 绑定。签到脚本在整轮签到存在失败账号时，当天
+再幂等补跑一整轮；手动签到的真实结果由面板轮询 `/api/checkin/status` 显示。
 
 ## 客户端接入
 

@@ -552,5 +552,90 @@ class PausedExclusionTests(unittest.TestCase):
         self.assertEqual(got["today"], 100.0)
 
 
+class StatsCacheTests(unittest.TestCase):
+    def test_signin_gains_cache_reused_when_source_unchanged(self):
+        """同一日志/别名签名下第二次调用必须命中缓存，不再重解析。"""
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "signin.log"
+            p.write_text("[]\n", encoding="utf-8")
+            wd._GAINS_CACHE.clear()
+            with patch.object(wd, "SIGNIN_LOG", p):
+                with patch.object(wd, "_signin_gains_uncached", wraps=wd._signin_gains_uncached) as unc:
+                    wd.signin_gains()
+                    wd.signin_gains()
+                    self.assertEqual(unc.call_count, 1)
+            wd._GAINS_CACHE.clear()
+
+    def test_signin_gains_cache_expires_on_day_change(self):
+        """跨天且日志未变时缓存必须失效，否则今日收益会一直显示昨天的值。"""
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "signin.log"
+            p.write_text("[]\n", encoding="utf-8")
+            wd._GAINS_CACHE.clear()
+            day = {"now": datetime(2026, 12, 21, 12, 0, 0)}
+
+            class FakeDatetime(datetime):
+                @classmethod
+                def now(cls, tz=None):
+                    return day["now"]
+
+            with patch.object(wd, "SIGNIN_LOG", p), \
+                 patch.object(wd, "_aliases_source_key", return_value=("fixed",)), \
+                 patch.object(wd, "datetime", FakeDatetime), \
+                 patch.object(wd, "_signin_gains_uncached", wraps=wd._signin_gains_uncached) as unc:
+                wd.signin_gains()
+                wd.signin_gains()
+                self.assertEqual(unc.call_count, 1)  # 同一天命中缓存
+                # 跨天（日志签名、别名签名均不变）：缓存必须失效
+                day["now"] = datetime(2026, 12, 22, 12, 0, 0)
+                wd.signin_gains()
+                self.assertEqual(unc.call_count, 2)
+            wd._GAINS_CACHE.clear()
+
+    def test_model_usage_cache_reused_when_source_unchanged(self):
+        wd._MODEL_USAGE_CACHE.clear()
+        # 网关在实时写日志，签名每次都变；固定签名才能验证缓存命中逻辑。
+        fixed_sig = ((100, 1000), (200, 2000), (300, 3000))
+        with patch.object(wd, "_gateway_log_signature", return_value=fixed_sig), \
+             patch.object(wd, "_aliases_source_key", return_value=("fixed",)), \
+             patch.object(wd, "_model_usage_uncached", wraps=wd._model_usage_uncached) as unc:
+            wd.model_usage()
+            wd.model_usage()
+            self.assertEqual(unc.call_count, 1)
+        wd._MODEL_USAGE_CACHE.clear()
+
+    def test_canon_is_case_insensitive(self):
+        """日志 uid 大小写与别名表不一致时也必须归一到同一账号。"""
+        saved_aliases, saved_key = wd._account_aliases, wd._ALIASES_KEY
+        try:
+            # 真实 _load_account_aliases 同时登记完整 uid 与 8 位前缀，均为小写
+            wd._account_aliases = {"abcd1234efgh": {"uid-full"}, "abcd1234": {"uid-full"}}
+            forced_key = ("forced",)
+            wd._ALIASES_KEY = forced_key
+            alias_key_patch = patch.object(wd, "_aliases_source_key", return_value=forced_key)
+            alias_key_patch.start()
+            # 通过 signin_gains 的 _canon 间接验证：两条不同大小写的 uid 只算一次签到。
+            # 日期必须动态取当天，否则跨天后 today 恒为 0（test_stats 其它用例同理）。
+            today = datetime.now(timezone(timedelta(hours=8))).strftime("%Y-%m-%d")
+            text = "\n".join([
+                f"[{today} 10:00:00] " + json.dumps({"result": "single", "uid_hint": "abcd1234…",
+                                                        "report": "成功领取 100 积分"}, ensure_ascii=False),
+                f"[{today} 10:01:00] " + json.dumps({"result": "single", "account": "ABCD1234EFGH",
+                                                        "report": "成功领取 100 积分"}, ensure_ascii=False),
+            ])
+            with tempfile.TemporaryDirectory() as td:
+                p = Path(td) / "signin.log"
+                p.write_text(text, encoding="utf-8")
+                wd._GAINS_CACHE.clear()
+                with patch.object(wd, "SIGNIN_LOG", p):
+                    gains = wd.signin_gains()
+            # 同一账号签到分只算一次 => 100，不是 200
+            self.assertEqual(gains["today"], 100.0)
+            wd._GAINS_CACHE.clear()
+            alias_key_patch.stop()
+        finally:
+            wd._account_aliases, wd._ALIASES_KEY = saved_aliases, saved_key
+
+
 if __name__ == "__main__":
     unittest.main()

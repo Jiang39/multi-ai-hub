@@ -169,41 +169,42 @@ class HubService:
         # expires_at 看不出来，用余额接口做鉴权探测。
         # 探测带 5 分钟 TTL 缓存，且未知状态不覆盖旧结论，不会放大请求。
         try:
-            from .health_probe import probe_account
-            for r in rows:
-                if r.get("platform") != "workbuddy":
-                    continue
-                # 余额查询失败的账号恰恰最可能是吊销，不能跳过探测
+            adapter = self.adapters.get("workbuddy")
+            probe = getattr(adapter, "probe_health", None)
+            if probe is not None:
                 # 令牌不离开适配器边界：这里用 discover_accounts 拿到的 uid，
                 # 由适配器内部提供探测所需的鉴权读，不在返回值里放令牌。
-                adapter = self.adapters.get("workbuddy")
-                probe = getattr(adapter, "probe_health", None)
-                if probe is None:
-                    continue
-                result = probe(str(r.get("uid") or r.get("uidFull") or ""))
-                if result and result.get("state") == "revoked":
-                    r["health"] = "revoked"
-                    r["error"] = "登录态已吊销，请重新登录"
-                    r["ok"] = False
-                    # 按吊销来源区分两态：
-                    # - refreshToken 被吊销但 AT 未验证 → renew_dead，仍能跑量，不退出选号；
-                    # - 余额探测拿到真实 401 → auth_rejected，立即退出选号直到重登。
-                    uid = str(r.get("uid") or r.get("uidFull") or "")
-                    try:
-                        from . import health_probe as _hp
-                        rt_state = _hp.account_state(uid).get("state")
-                        if rt_state == "renew_dead":
-                            # 保活脚本判 RT 死，AT 仍可用；保留在选号池里跑量。
-                            r["ok"] = True
-                            r["error"] = "refreshToken 已失效，登录态到期前仍可用"
-                            r["health"] = "renew_dead"
-                        else:
-                            from . import workbuddy_native as _wn
-                            _wn.POOL.mark_auth_rejected(uid)
-                    except Exception:
-                        pass
-                else:
-                    r["health"] = result.get("state", "unknown") if result else "unknown"
+                targets = [(r, str(r.get("uid") or r.get("uidFull") or ""))
+                           for r in rows if r.get("platform") == "workbuddy"]
+                # 串行探测 24 号最坏 192s（每号 TIMEOUT 8s）；4 路并行降到约 48s。
+                # probe_health 只读凭据、无共享写，TTL 缓存仍由 health_probe 自己保证。
+                from concurrent.futures import ThreadPoolExecutor
+                with ThreadPoolExecutor(max_workers=min(4, max(1, len(targets)))) as pool:
+                    probe_results = list(pool.map(lambda t: probe(t[1]), targets))
+                for (r, uid), result in zip(targets, probe_results):
+                    if result and result.get("state") == "revoked":
+                        r["health"] = "revoked"
+                        r["error"] = "登录态已吊销，请重新登录"
+                        r["ok"] = False
+                        # 按吊销来源区分两态：
+                        # - refreshToken 被吊销但 AT 未验证 → renew_dead，仍能跑量，不退出选号；
+                        # - 余额探测拿到真实 401 → auth_rejected，立即退出选号直到重登。
+                        try:
+                            from . import health_probe as _hp
+                            rt_state = _hp.account_state(uid).get("state")
+                            if rt_state == "renew_dead":
+                                # 保活脚本判 RT 死，AT 仍可用；保留在选号池里跑量。
+                                r["ok"] = True
+                                r["error"] = "refreshToken 已失效，登录态到期前仍可用"
+                                r["health"] = "renew_dead"
+                            # 余额探测偶发 401（代理抖动/网关瞬断）不能永久踢出选号：
+                            # 真正的 401 由网关选号路径（workbuddy_native.chat_sync 的
+                            # 401→refresh 分支）确认后才 mark_auth_rejected。这里只更新
+                            # 面板显示状态，避免一次探测误杀仍可用的账号。
+                        except Exception:
+                            pass
+                    else:
+                        r["health"] = result.get("state", "unknown") if result else "unknown"
         except Exception:
             pass
 
@@ -457,10 +458,16 @@ class HubService:
         err = result.get("error") if isinstance(result.get("error"), dict) else {}
         text = f"{err.get('type', '')} {err.get('message', '')}".lower()
         status = int(err.get("status") or 0)
-        limited = status == 429 or any(k in text for k in (
-            "429", "rate limit", "ratelimit", "too many requests", "限流", "频率",
-            "额度不足", "code 112", "pricingurl", "1005",
-        ))
+        # chat_sync 命中 11140 会暂停该号并返回 type=rate_limit_error + retryAfterSeconds，
+        # 期待上层 for 循环换号；但旧判据只看 status==429 或"限流"等关键词，
+        # 该错误 status=403、文案含"受限"不含"限流"，被判为不可重试直接返回，
+        # 于是"正在切换其他账号"的承诺落空。显式认这个 type + retryAfter 信号。
+        limited = (status == 429 or err.get("type") == "rate_limit_error"
+                   or bool(err.get("retryAfterSeconds"))
+                   or any(k in text for k in (
+                       "429", "rate limit", "ratelimit", "too many requests", "限流", "频率",
+                       "额度不足", "code 112", "pricingurl", "1005",
+                   )))
         return limited, str(err.get("message") or "")
 
     def chat(self, platform: str, model: str, payload: dict[str, Any],
@@ -526,9 +533,13 @@ class HubService:
                 GOVERNANCE.note_failure(platform, acct.uid, err_msg)
             if not limited:
                 return result
-            retry = parse_retry_ms(err_msg)
-            GOVERNANCE.mark_account(platform, acct.uid, retry)
-            GOVERNANCE.mark_model(platform, acct.uid, model, retry)
+            # parse_retry_ms 返回的是「相对时长」（retryAfter: 30 -> 30000ms），
+            # 而 mark_account/mark_model 的 until_ms 是绝对截止时间戳。
+            # 直接用相对值会被 max(now+1000, ...) 兜底成默认冷却，上游重置时间丢失。
+            retry_rel = parse_retry_ms(err_msg)
+            retry_until = (int(time.time() * 1000) + retry_rel) if retry_rel else None
+            GOVERNANCE.mark_account(platform, acct.uid, retry_until)
+            GOVERNANCE.mark_model(platform, acct.uid, model, retry_until)
             last = result
             if len(tried) >= len(accts):
                 break
@@ -685,11 +696,27 @@ def delete_account(identifier: str) -> dict[str, Any]:
         return {"ok": False, "error": "找不到该账号（UID 不存在或已被删除）",
                 "warnings": warnings}
 
-    # 2) 网关池文件（含备份）：_wn.POOL_DIR 是 runtime 根，池文件在 runtime/pool 下
+    # 2) 网关池文件（含备份）：_wn.POOL_DIR 是 runtime 根，池文件在 runtime/pool 下。
+    # 删除前先读出该账号的 uin：用于清理以 uin 为键的模型级冷却；
+    # 黑名单只登记 uid 派生标识（见 5c），不登记 nickname/uin 避免误伤同名健康账号。
+    deleted_uins: set[str] = set()
     try:
         pool_dir = _wn.POOL_DIR / "pool"
+        main_pool = pool_dir / f"pool-{short}.info"
+        pool_files = [main_pool] + sorted(pool_dir.glob(f"pool-{short}.info.bak*"))
+        for p in pool_files:
+            try:
+                if p.exists():
+                    info = read_json(p, {})
+                    acct = info.get("account") if isinstance(info, dict) else None
+                    if isinstance(acct, dict):
+                        v = acct.get("uin")
+                        if v and str(v).strip():
+                            deleted_uins.add(str(v).strip().lower())
+            except Exception:
+                pass
         removed_pool = False
-        for p in [pool_dir / f"pool-{short}.info"] + sorted(pool_dir.glob(f"pool-{short}.info.bak*")):
+        for p in pool_files:
             try:
                 p.unlink(missing_ok=True)
                 removed_pool = True
@@ -769,8 +796,9 @@ def delete_account(identifier: str) -> dict[str, Any]:
         warnings.append("清理额度快照失败：%s" % type(exc).__name__)
 
     # 5c) 登记已删账号黑名单：统计（消耗/收益）按暂停号同口径剔除该号历史流水。
-    # 存完整 uid + 短 uid：日志里 account= 可能是短 uid，而已删号不在池里、别名
-    # 映射查不到它，必须把短 uid 也记下来才能被 _is_excluded 的前缀匹配命中。
+    # 只登记 uid 派生的标识：完整 uid + 8 位短 uid。二者都是该号独有、无现实碰撞。
+    # 不登记 nickname/uin：它们可能与其它账号同名，而 _is_excluded 的精确相等
+    # 分支会把同名的健康账号流水一起剔除（前缀分支虽有长度>=8 保护，精确分支没有）。
     try:
         deleted = read_json(DELETED_ACCOUNTS_FILE, {})
         ids = list(deleted.get("accounts") or []) if isinstance(deleted, dict) else list(deleted)
@@ -779,6 +807,52 @@ def delete_account(identifier: str) -> dict[str, Any]:
         write_json(DELETED_ACCOUNTS_FILE, {"accounts": sorted(merged)}, backup=True)
     except Exception as exc:
         warnings.append("登记已删账号失败：%s" % type(exc).__name__)
+
+    # 5d) 清限流冷却：内存 cooldowns/recent_429 + 模型冷却 + ratelimit.json。
+    # 不清的话删号后冷却条目长期残留，新号复用相同 uid/uin 会继承旧冷却被额外跳过。
+    try:
+        with _wn.POOL.lock:
+            for ident_key in (key, short.lower()):
+                _wn.POOL.cooldowns.pop(ident_key, None)
+                _wn.POOL.recent_429.pop(ident_key, None)
+        # 模型冷却键形如 <uin>|<model>：只精确比较 " | " 前的 uin 段，
+        # 子串包含会误删同前缀健康账号的冷却。
+        ident_keys = deleted_uins | {key, short.lower()}
+
+        def _model_key_matches(k: str) -> bool:
+            owner = str(k).split("|", 1)[0].strip().lower()
+            return bool(owner) and owner in ident_keys
+
+        mc = getattr(_wn, "MODEL_COOLDOWNS", None)
+        if mc is not None:
+            mc._load()
+            with mc.lock:
+                stale = [k for k in list(mc.items) if _model_key_matches(str(k))]
+                for k in stale:
+                    mc.items.pop(k, None)
+                if stale:
+                    mc.write()
+        # 持久化 ratelimit.json：清 accounts 里目标 uid 的项、models 里目标 uin 的项
+        rl = read_json(_wn.RL_FILE, {})
+        changed = False
+        if isinstance(rl, dict):
+            accts = rl.get("accounts")
+            if isinstance(accts, dict):
+                for k in list(accts):
+                    if key in str(k).lower() or short.lower() in str(k).lower() \
+                            or str(accts[k].get("uid", "")).lower() == key:
+                        accts.pop(k, None)
+                        changed = True
+            models = rl.get("models")
+            if isinstance(models, dict):
+                for k in list(models):
+                    if _model_key_matches(str(k)):
+                        models.pop(k, None)
+                        changed = True
+            if changed:
+                write_json(_wn.RL_FILE, rl, backup=True)
+    except Exception as exc:
+        warnings.append("清理限流冷却失败：%s" % type(exc).__name__)
 
     # 6) 让网关/面板立即不再看到该账号：清账号扫描缓存与日志缓存
     try:

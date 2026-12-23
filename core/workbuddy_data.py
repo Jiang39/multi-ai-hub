@@ -292,7 +292,7 @@ def _is_excluded(name: str, exclude: set[str]) -> bool:
 
 
 # 日志账号名(nickname / uid 前缀) -> 对应 uid 集合，由 _load_account_aliases() 填充。
-# 只允许整 dict 原子替换，禁止原地 clear()：面板是多线程服务，读者无锁，
+# 统计缓存共用同一把锁（gains / model_usage），只允许整 dict 原子替换，禁止原地 clear()：面板是多线程服务，读者无锁，
 # 原地清空会让并发请求读到半初始化的映射，暂停账号就会漏过滤。
 _account_aliases: dict[str, set[str]] = {}
 _ALIASES_LOCK = __import__("threading").Lock()
@@ -463,7 +463,39 @@ def usage_stats(exclude: set[str] | list[str] | None = None) -> dict:
     return {k: (dict(v) if isinstance(v, dict) else v) for k, v in _result.items()}
 
 
+_GAINS_CACHE: dict[tuple, dict] = {}
+_STATS_CACHE_LOCK = __import__("threading").Lock()
+
+
 def signin_gains(exclude: set[str] | list[str] | None = None) -> dict:
+    """带签名缓存的签到统计入口。
+
+    签到日志可能数 MB，面板每次刷新都全量重解析。用 (排除账号, 日志签名,
+    别名表签名) 作键：源文件与排除列表都不变时直接复用，避免重复扫描。
+    """
+    excl_key = frozenset(str(x).strip().lower() for x in (exclude or []) if str(x).strip())
+    try:
+        st = SIGNIN_LOG.stat()
+        log_sig = (st.st_mtime_ns, st.st_size)
+    except OSError:
+        log_sig = (-1, -1)
+    # 结果里的 today / 近 7/30 天窗口依赖「当天日期」；跨天后若日志尚无新写入
+    # （签名不变），必须让缓存失效，否则面板会一直显示昨天的今日收益。
+    key = (excl_key, log_sig, _aliases_source_key(),
+           datetime.now(TZ_CN).date().isoformat())
+    with _STATS_CACHE_LOCK:
+        hit = _GAINS_CACHE.get(key)
+        if hit is not None:
+            return hit
+    result = _signin_gains_uncached(exclude)
+    with _STATS_CACHE_LOCK:
+        if len(_GAINS_CACHE) >= 4:
+            _GAINS_CACHE.clear()
+        _GAINS_CACHE[key] = result
+    return result
+
+
+def _signin_gains_uncached(exclude: set[str] | list[str] | None = None) -> dict:
     """从签到日志统计积分入账，按本地日期归日（所有账号合计）。
 
     口径（踩过两次坑后的修正版）：
@@ -498,12 +530,14 @@ def signin_gains(exclude: set[str] | list[str] | None = None) -> dict:
             s = str(raw or "").strip().replace("…", "")
             if not s:
                 continue
-            hit = _account_aliases.get(s)
+            # 别名表键统一小写；日志里 uid/昵称大小写不一致时也要归一到同一账号。
+            low = s.lower()
+            hit = _account_aliases.get(low)
             if hit:
                 return sorted(hit)[0]
             # uid_hint 截断到 8 位前缀再查一次
             if len(s) >= 8:
-                hit = _account_aliases.get(s[:8])
+                hit = _account_aliases.get(low[:8])
                 if hit:
                     return sorted(hit)[0]
         return str(name or account or "?")
@@ -680,17 +714,19 @@ def _per_account_today_uncached(today: str) -> dict[str, dict[str, float]]:
             continue
         uid = str(acct.get("uid") or "")
         nick = acct.get("nickname")
-        if isinstance(nick, dict):  # $wbEncrypted 信封读不到
-            continue
-        label = uid_to_label.get(uid, "") or (nick.strip() if isinstance(nick, str) and nick.strip() else "")
+        # 加密信封的 nickname 读不到文本，但 uid 仍然有效：
+        # 不能因为 nick 是 dict 就跳过整个账号，否则该号的 uid/uin 流水
+        # 无法映射到签到快照 label，收入和消耗会落到错误 key。
+        nick_text = nick.strip() if isinstance(nick, str) and nick.strip() else ""
+        label = uid_to_label.get(uid, "") or nick_text
         if uid and label:
-            nick_to_label[uid] = label            # uid 前缀/完整 uid -> label
-            nick_to_label[uid[:8]] = label
-        if isinstance(nick, str) and nick.strip() and label:
-            nick_to_label[nick.strip()] = label  # nickname -> label
+            nick_to_label[uid.lower()] = label            # 完整 uid -> label
+            nick_to_label[uid[:8].lower()] = label        # uid 前缀 -> label
+        if nick_text and label:
+            nick_to_label[nick_text.lower()] = label      # nickname -> label
 
     def label_of(raw: str) -> str:
-        return nick_to_label.get(raw, raw)
+        return nick_to_label.get(str(raw or "").strip().lower(), raw)
 
     # --- 收入：签到日志，按账号 name ---
     if SIGNIN_LOG.exists():
@@ -811,7 +847,37 @@ def _per_account_today_uncached(today: str) -> dict[str, dict[str, float]]:
     }
 
 
+_MODEL_USAGE_CACHE: dict[tuple, dict] = {}
+
+
+def _live_cooldown_signature() -> tuple:
+    """ratelimit.json 的内容签名：实时限流冷却变化会改变限流矩阵，但不改网关日志。"""
+    p = POOL_DIR / "ratelimit.json"
+    try:
+        st = p.stat()
+        return (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return (-1, -1)
+
+
 def model_usage() -> dict:
+    """带日志签名缓存的用量统计入口（网关日志数 MB，避免每次刷新重解析）。"""
+    _key = (_gateway_log_signature(), _aliases_source_key(),
+            _live_cooldown_signature(),
+            datetime.now(TZ_CN).date().isoformat())
+    with _STATS_CACHE_LOCK:
+        hit = _MODEL_USAGE_CACHE.get(_key)
+        if hit is not None:
+            return hit
+    result = _model_usage_uncached()
+    with _STATS_CACHE_LOCK:
+        if len(_MODEL_USAGE_CACHE) >= 4:
+            _MODEL_USAGE_CACHE.clear()
+        _MODEL_USAGE_CACHE[_key] = result
+    return result
+
+
+def _model_usage_uncached() -> dict:
     """按账号 + 模型统计网关日志里的用量与限流（429）。
 
     网关日志每行 `→ model=... account=...` 记请求，`← ... credit=N` 记成功消耗，

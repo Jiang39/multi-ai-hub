@@ -32,7 +32,7 @@ class AuthFailOverTests(unittest.TestCase):
         # 初始选 bad；bad 的第一/二次请求（含刷新重试）都 401；换到 good 后 200。
         calls = {"n": 0}
 
-        def fake_forward(cfg_, cred, token, body):
+        def fake_forward(cfg_, cred, token, body, headers_out=None):
             calls["n"] += 1
             if cred.uid == "bad":
                 return 401, "unauthorized"
@@ -102,7 +102,7 @@ class AuthFailOverTests(unittest.TestCase):
                "authFailureCooldownMs": 300_000}
         seen: list[str] = []
 
-        def fake_forward(cfg_, cred, token, body):
+        def fake_forward(cfg_, cred, token, body, headers_out=None):
             seen.append(cred.uid)
             if cred.uid == "c":
                 return 200, "ok-sse"
@@ -142,7 +142,7 @@ class AuthFailOverTests(unittest.TestCase):
                "authFailureCooldownMs": 300_000}
         seen: list[str] = []
 
-        def fake_forward(cfg_, cred, token, body):
+        def fake_forward(cfg_, cred, token, body, headers_out=None):
             seen.append(cred.uid)
             if cred.uid == "a":
                 return 429, "限流"
@@ -188,7 +188,7 @@ class AuthFailOverTests(unittest.TestCase):
                "retryOnRateLimit": True, "rateLimitCooldownMs": 60_000,
                "authFailureCooldownMs": 300_000}
 
-        def fake_forward(cfg_, cred, token, body):
+        def fake_forward(cfg_, cred, token, body, headers_out=None):
             if cred.uid == "a":
                 return 429, "限流，2026-12-03 12:00:00 UTC+8 恢复"
             return 200, "ok-sse"
@@ -231,7 +231,7 @@ class AuthFailOverTests(unittest.TestCase):
         restricted = ('{"code":11140,"msg":"request illegal","displayMsg":'
                       '{"en":"Your account has been restricted due to unusual activity"}}')
 
-        def fake_forward(cfg_, cred, token, body):
+        def fake_forward(cfg_, cred, token, body, headers_out=None):
             seen.append(cred.uid)
             if cred.uid == "bad":
                 return 403, restricted
@@ -272,7 +272,7 @@ class AuthFailOverTests(unittest.TestCase):
         seen: list[str] = []
         restricted = '{"code":11140,"msg":"request illegal, restricted"}'
 
-        def fake_forward(cfg_, cred, token, body):
+        def fake_forward(cfg_, cred, token, body, headers_out=None):
             seen.append(cred.uid)
             if cred.uid == "a":
                 return 429, "限流"
@@ -324,7 +324,7 @@ class AuthFailOverTests(unittest.TestCase):
         seen: list[str] = []
         restricted = '{"code":11140,"msg":"request illegal, restricted"}'
 
-        def fake_forward(cfg_, cred, token, body):
+        def fake_forward(cfg_, cred, token, body, headers_out=None):
             seen.append(cred.uid)
             if cred.uid == "a":
                 return 401, "unauthorized"

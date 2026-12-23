@@ -156,6 +156,16 @@ class StartupRejectRestoreTests(unittest.TestCase):
                 self.assertIn("u1", pool.auth_rejected, "重启后应从磁盘恢复 auth_rejected")
                 self.assertIsNone(pool.pick(), "被拒绝账号不应参与选号")
 
+                # 跨进程场景：面板重登只清磁盘状态，网关进程内存里还留着旧标记。
+                # 下一次 _scan 必须以磁盘为准重建，移除已恢复的账号。
+                hp.clear_account_state("u1")
+                with mock.patch.object(wn, "GW_CONFIG", cfg), \
+                     mock.patch.object(wd, "credits_by_uid", return_value={}):
+                    pool._scan(force=True)
+                self.assertNotIn("u1", pool.auth_rejected,
+                                 "磁盘已清除后，网关进程内存标记也必须同步移除")
+                self.assertIsNotNone(pool.pick(), "恢复后的账号应重新参与选号")
+
 
 class PausedAccountTests(unittest.TestCase):
     def test_is_account_paused_by_prefix_and_pick_excludes(self):

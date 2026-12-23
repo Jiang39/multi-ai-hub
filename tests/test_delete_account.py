@@ -43,7 +43,9 @@ class TestDeleteAccount(unittest.TestCase):
         self.pool_dir = self.root / "runtime" / "pool"
         self.pool_dir.mkdir(parents=True)
         self.pool_file = self.pool_dir / f"pool-{SHORT}.info"
-        write_json(self.pool_file, {"account": {"uid": UID}, "auth": {}})
+        # nickname/uin 故意与另一账号同名，用于验证删号黑名单只登记 uid 派生标识
+        write_json(self.pool_file, {"account": {"uid": UID, "nickname": "shared-name",
+                                               "uin": "12345678"}, "auth": {}})
         # 网关配置：优先/暂停名单都含这个 uid，extraFiles 也含它的池路径
         self.gw_cfg = self.root / "config.json"
         write_json(self.gw_cfg, {
@@ -112,10 +114,12 @@ class TestDeleteAccount(unittest.TestCase):
         snap = json.loads(self.snapshot.read_text(encoding="utf-8"))
         self.assertNotIn(f"workbuddy:{UID}", snap["2026-12-19"])
         self.assertIn("workbuddy:other", snap["2026-12-19"])
-        # 已删账号黑名单登记完整 uid + 短 uid
+        # 已删账号黑名单只登记完整 uid + 短 uid，不登记 nickname/uin（防误伤同名健康账号）
         deleted = json.loads(self.deleted.read_text(encoding="utf-8"))["accounts"]
         self.assertIn(UID.lower(), deleted)
         self.assertIn(SHORT.lower(), deleted)
+        self.assertNotIn("shared-name", deleted)
+        self.assertNotIn("12345678", deleted)
         self.assertEqual(r["warnings"], [])
 
     def test_delete_missing_uid_is_error(self):

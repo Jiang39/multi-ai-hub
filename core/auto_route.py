@@ -76,6 +76,7 @@ def _load_or_create_session_salt() -> str:
         except (OSError, ValueError):
             pass
         salt = secrets.token_hex(16)
+        tmp = None
         try:
             target.parent.mkdir(parents=True, exist_ok=True)
             tmp = target.with_name(f"{target.name}.{__import__('os').getpid()}.tmp")
@@ -87,6 +88,12 @@ def _load_or_create_session_salt() -> str:
             tmp.replace(target)
         except OSError:
             pass
+        finally:
+            if tmp is not None:
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
         return salt
     return secrets.token_hex(16)
 
@@ -158,6 +165,7 @@ def _write_metrics_state(counters: dict[str, Any], loaded_at: float, enabled: bo
     避免半文件被读到。
     """
     with _METRICS_LOCK:
+        tmp = None
         try:
             METRICS_STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
             tmp = METRICS_STATE_FILE.with_name(
@@ -167,6 +175,13 @@ def _write_metrics_state(counters: dict[str, Any], loaded_at: float, enabled: bo
             tmp.replace(METRICS_STATE_FILE)
         except OSError:
             pass
+        finally:
+            # 写入/替换失败时 tmp 会残留（历史上积累过 458 个），必须清理。
+            if tmp is not None:
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
 
 def _load_config() -> RouteConfig:
@@ -470,6 +485,7 @@ def release_session(session_key: str | Iterable[str], model: str | None = None) 
         removed += len(data) - len(remaining)
         rp._PERSISTED_STICKY.clear()
         rp._PERSISTED_STICKY.update(remaining)
+        tmp = None
         try:
             rp.STICKY_FILE.parent.mkdir(parents=True, exist_ok=True)
             tmp = rp.STICKY_FILE.with_name(
@@ -478,6 +494,12 @@ def release_session(session_key: str | Iterable[str], model: str | None = None) 
             tmp.replace(rp.STICKY_FILE)
         except OSError:
             pass
+        finally:
+            if tmp is not None:
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
     return removed
 
 

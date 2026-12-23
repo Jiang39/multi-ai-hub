@@ -1256,6 +1256,17 @@ def unbind_account(name):
                 removed = True
             except OSError:
                 cleanup_path = staged
+        # 凭据副本由 write_json(backup=True) 生成 .bak，里面含明文 token。
+        # 主凭据删了但 .bak 残留 = 已删账号没删干净 + 明文凭据留在磁盘。
+        # 按注册表里的凭据名定位备份（path 此时可能已指向 staged，不能用它拼）。
+        cred_bak = os.path.join(accounts_dir(), str(entry["credential"]) + ".bak")
+        try:
+            os.unlink(cred_bak)
+        except FileNotFoundError:
+            pass
+        except OSError:
+            # 备份删除失败不阻塞解绑，但要提示用户手动清理。
+            cleanup_path = cleanup_path or cred_bak
     out = {"account": name, "credential_removed": removed, "active": registry.get("active"),
            "report": "已解绑账号「%s」，还剩 %d 个账号" % (name, len(registry["accounts"]))}
     if cleanup_path:
@@ -1408,7 +1419,7 @@ def _record_account_run(name, out, code, expected):
                         timespec="seconds")
                     entry["last_result"] = str(out.get("result") or "UNKNOWN")[:64]
                     entry["last_code"] = as_int(code, 0)
-                    # 今日尝试次数：成功清零，失败+1（#4 21:00 补跑判据）。
+                    # 今日尝试次数：成功清零，失败+1（供 accounts 展示与补跑诊断）。
                     # 旧 accounts.json 无字段时按默认值处理，不破坏现有注册表。
                     today = datetime.now().strftime("%Y-%m-%d")
                     result = str(out.get("result") or "UNKNOWN")
@@ -1450,18 +1461,27 @@ def _mark_night_retried() -> None:
 
 
 def _night_retry_due(out, entry, action) -> bool:
-    """21:00 后本轮未签、且今天尚未补跑过时，补跑一次（每天最多补跑一次）。
+    """整轮签到失败时补跑一次（每天最多补跑一次）。
 
-    判据刻意不看「当日总尝试次数」：白天失败过正是最需要晚间补跑的场景，
+    判据刻意不看「当日总尝试次数」：白天失败过正是最需要补跑的场景，
     用总次数会把这种情况排除掉。改用独立状态文件记录哪天已经补跑过，
     不与注册表写入绑定——注册表锁超时时仍能保证「每天最多补跑一次」。
+
+    不限制 21:00 后：签到窗口在 03:00–07:00，开机晚/代理晚起导致的失败
+    白天就能发现，等到 21:00 已经没有 silent 主任务可触发，补跑窗口形同虚设。
+
+    补跑只针对整轮（_run_rotation 汇总行），不能在单账号 _run_one_account 里
+    触发：否则轮转中第一个失败的号会写掉当天标记，只补跑自己，其余号全被饿死。
     """
     if action not in ("auto", "silent", "silent-all", "auto-all") and action not in POLL_ACTIONS:
         return False
-    if datetime.now().hour < 21:
+    if not (out or {}).get("_rotation_summary"):
         return False
-    result = str((out or {}).get("result") or "")
-    if result not in ("NETWORK", "TIMEOUT", "ERROR", "UNKNOWN"):
+    accounts = (out or {}).get("accounts") or []
+    # 整轮判定：汇总行 result=ALL，只要本轮有 NETWORK/TIMEOUT/ERROR/UNKNOWN
+    # 的失败账号就补跑一次；全部 CLAIMED/ALREADY/DEFERRED 则不补。
+    if not any(str(a.get("result") or "") in ("NETWORK", "TIMEOUT", "ERROR", "UNKNOWN")
+               for a in accounts if isinstance(a, dict)):
         return False
     if (out or {}).get("skipped"):
         return False
@@ -1480,7 +1500,7 @@ def _merge_night_retry(out, retry_out, retry_code):
     if retry_code == 0 and result in ("CLAIMED", "ALREADY"):
         merged.update({k: v for k, v in retry_out.items()
                        if k not in ("report", "growth", "growth_result", "growth_credits")})
-        merged["report"] = str(out.get("report") or "") + "；21:00 补跑成功"
+        merged["report"] = str(out.get("report") or "") + "；补跑成功"
         merged["skipped"] = False
         merged["needs_attention"] = False
     elif result in ("NO_SESSION", "AUTH_REJECTED", "FORBIDDEN", "NO_AUTH"):
@@ -1495,13 +1515,19 @@ def _merge_night_retry(out, retry_out, retry_code):
     return merged
 
 
-def _maybe_night_retry(action, out, entry, headers, endpoint):
-    """在 silent 主逻辑后按需补跑一次 run_auto（幂等），返回合并后的 (code, out)。"""
+def _maybe_night_retry(action, out, entry, headers, endpoint, retry_all=None):
+    """整轮失败时按需再跑一轮（幂等），返回合并后的 (code, out)。
+
+    retry_all 是整轮补跑回调：无参执行完整轮转，避免单账号 run_auto 只补一个号。
+    """
     if not _night_retry_due(out, entry, action):
         return 0, out
     _mark_night_retried()  # 先落标记：即使后续崩溃/落盘失败也不会当天重复补跑
     try:
-        rcode, rout = run_auto(headers, endpoint)
+        if retry_all is not None:
+            rcode, rout = retry_all()
+        else:
+            rcode, rout = run_auto(headers, endpoint)
     except Exception as e:
         return 0, dict(out, skipped=True, night_retried=True, retry_error=type(e).__name__)
     return rcode, _merge_night_retry(out, rout, rcode)
@@ -1530,14 +1556,31 @@ def build_headers(session):
     return headers
 
 
-def _request(url, headers, method="GET", payload=None, timeout=REQUEST_TIMEOUT):
+def _proxy_configured(url):
+    """该 URL 的 scheme 是否配了代理（环境变量或系统代理）。"""
+    scheme = urllib.parse.urlsplit(url).scheme
+    return bool(urllib.request.getproxies().get(scheme))
+
+
+def _request_once(url, headers, method="GET", payload=None, timeout=REQUEST_TIMEOUT, direct=False):
     body = None
     if payload is not None:
         body = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(url, data=body, headers=headers, method=method)
     ctx = ssl.create_default_context()
+    if direct:
+        opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}),
+            urllib.request.HTTPSHandler(context=ctx),
+        )
+    else:
+        opener = None
     try:
-        with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
+        if opener is not None:
+            resp_cm = opener.open(req, timeout=timeout)
+        else:
+            resp_cm = urllib.request.urlopen(req, timeout=timeout, context=ctx)
+        with resp_cm as resp:
             raw = resp.read().decode("utf-8")
             try:
                 return resp.status, json.loads(raw)
@@ -1553,6 +1596,17 @@ def _request(url, headers, method="GET", payload=None, timeout=REQUEST_TIMEOUT):
         return CODE_NO_NETWORK, {"error": str(e.reason)}
     except Exception as e:
         return CODE_NO_NETWORK, {"error": str(e)}
+
+
+def _request(url, headers, method="GET", payload=None, timeout=REQUEST_TIMEOUT):
+    code, body = _request_once(url, headers, method, payload, timeout)
+    # 开机后 Clash 等本地代理往往比计划任务晚起：此时连接 127.0.0.1 代理会被
+    # WinError 10061 拒绝，请求根本没发到上游。直连重试一次既不重复提交写操作，
+    # 也能避免整轮签到因代理未就绪全军覆没。
+    reason = str(body.get("error") or "") if isinstance(body, dict) else ""
+    if code == CODE_NO_NETWORK and "10061" in reason and _proxy_configured(url):
+        return _request_once(url, headers, method, payload, timeout, direct=True)
+    return code, body
 
 
 def post(url, headers, payload=None, retry=False):
@@ -2103,6 +2157,10 @@ def ensure_first_buddy(headers, endpoint):
     # 等待不计入网络预算，不会挤占其它账号的时间片。
     _CONV_ATTEMPTS = 7          # 首次 + 最多 6 次重试
     _CONV_DELAY = 25            # 每次重试前等服务端入库（秒）
+    # 墙钟总等待上限：silent-poll 任务 PT5M=300s，多个账号轮转时若每个号都
+    # 等满 6×25=150s 会整体超时被杀（LastTaskResult=267014）。这里给单账号
+    # 的入库等待设总上限，超了就放弃本账号，留给后面的号。
+    _CONV_WALL_BUDGET = 150.0
 
     def _report_conversation():
         ev_headers = dict(headers)
@@ -2135,6 +2193,7 @@ def ensure_first_buddy(headers, endpoint):
             return result
         _sleep_no_budget(1)
         # 4) 领取首只 Buddy；若会话前置尚未入库，重新上报并等待后重试。
+        conv_wall_start = time.monotonic()
         for attempt in range(_CONV_ATTEMPTS):
             fcode, fbody = _post_growth("/buddy/first", {})
             if fcode in (401, 403):
@@ -2150,7 +2209,11 @@ def ensure_first_buddy(headers, endpoint):
                     dig(fbody, "msg") or _http_label(fcode)), failed=True,
                     hard=_is_hard_failure(fcode))
                 break
-            _sleep_no_budget(_CONV_DELAY)
+            wall_left = _CONV_WALL_BUDGET - (time.monotonic() - conv_wall_start)
+            if wall_left <= 0:
+                result.update(msg="首只 Buddy 等待入库超时，跳过本账号", failed=True)
+                break
+            _sleep_no_budget(min(_CONV_DELAY, wall_left))
             _report_conversation()
             _sleep_no_budget(1)
     except Exception as e:
@@ -2234,7 +2297,7 @@ def run_growth(headers, endpoint):
             return 1, {"result": "NETWORK",
                        "report": "网络不可达，成长中心跳过（%s）" % (sbody.get("error") or "")}
         if _check_auth(scode):
-            return 1, _auth_failure(scode)
+            return _stop_for_auth(scode)
         if not _note_http(scode, sbody, "查旅行状态", required=True):
             state = dig(sbody, "state")
             if state in ("idle", "traveling", "arrived"):
@@ -2248,7 +2311,7 @@ def run_growth(headers, endpoint):
             record_id = dig(sbody, "record_id")
             ccode, cbody = post(base + "/buddy/travel/claim", headers, {"record_id": record_id})
             if _check_auth(ccode):
-                return 1, _auth_failure(ccode)
+                return _stop_for_auth(ccode)
             if _api_success(ccode, cbody) and dig(cbody, "reward_credit") is not None:
                 got = as_int(dig(cbody, "reward_credit"))
                 credits_gained += got
@@ -2282,7 +2345,7 @@ def run_growth(headers, endpoint):
         try:
             tcode, tbody = get(base + "/tasks", headers)
             if _check_auth(tcode):
-                return 1, _auth_failure(tcode)
+                return _stop_for_auth(tcode)
             if not _note_http(tcode, tbody, "查任务列表"):
                 tasks = dig(tbody, "tasks") or []
                 # 真实契约（2026-09 从桌面端成长中心 H5 的 growthSpace chunk 读出）：
@@ -2303,7 +2366,7 @@ def run_growth(headers, endpoint):
                     acode, abody = post(base + "/tasks/accept", headers,
                                         {"task_codes": batch})
                     if _check_auth(acode):
-                        return 1, _auth_failure(acode)
+                        return _stop_for_auth(acode)
                     # 逐条读 results：接单失败必须报出来（常见
                     # "prerequisite not met: first_buddy (no buddy instance found)"），
                     # 静默吞掉的话接口坏了也没人知道——轮询空跑是不写日志的。
@@ -2333,7 +2396,7 @@ def run_growth(headers, endpoint):
                     try:
                         ccode, cbody = post(base + "/tasks/%s/claim" % code, headers, {})
                         if _check_auth(ccode):
-                            return 1, _auth_failure(ccode)
+                            return _stop_for_auth(ccode)
                         if 200 <= ccode < 300 and not dig(cbody, "already_claimed"):
                             # 优先用服务端实发数值；列表里的 reward_credit 只是活动配置，
                             # 改版时会和实发对不上，挖不到才回落到列表值。
@@ -2373,7 +2436,7 @@ def run_growth(headers, endpoint):
         try:
             mcode, mbody = get(base + "/streak", headers)
             if _check_auth(mcode):
-                return 1, _auth_failure(mcode)
+                return _stop_for_auth(mcode)
             if not _note_http(mcode, mbody, "查连登状态", required=True):
                 streak_body = mbody
                 # 余额兼容两种形状：{"makeup_cards":{"balance":2}} 与 {"makeup_cards":2}。
@@ -2385,7 +2448,7 @@ def run_growth(headers, endpoint):
                 if cards > 0:
                     hcode, hbody = get(base + "/heatmap", headers)
                     if _check_auth(hcode):
-                        return 1, _auth_failure(hcode)
+                        return _stop_for_auth(hcode)
                     if not _note_http(hcode, hbody, "查补登日历", required=True):
                         dates = _makeup_candidates(mbody, hbody)
                 if dates:
@@ -2397,7 +2460,7 @@ def run_growth(headers, endpoint):
                         ucode, ubody = post(base + "/makeup-cards/use", headers,
                                             {"target_date": d})
                         if _check_auth(ucode):
-                            return 1, _auth_failure(ucode)
+                            return _stop_for_auth(ucode)
                         if _api_success(ucode, ubody):
                             cards -= 1
                             made_up += 1
@@ -2437,7 +2500,7 @@ def run_growth(headers, endpoint):
         try:
             rcode, rbody = get(base + "/redeem/summary", headers)
             if _check_auth(rcode):
-                return 1, _auth_failure(rcode)
+                return _stop_for_auth(rcode)
             if not _note_http(rcode, rbody, "查连登兑换"):
                 # tier 传**档位标识**（"7d"/"14d"/"28d"），不是天数也不是档位名：
                 # 实测传 "starter"/"7"/7 分别得到 unknown tier / unknown tier /
@@ -2469,7 +2532,7 @@ def run_growth(headers, endpoint):
                         parts.append("连登兑换「%s」未解锁（连登天数不足）" % label)
                         continue
                     if _check_auth(c2code):
-                        return 1, _auth_failure(c2code)
+                        return _stop_for_auth(c2code)
                     if 200 <= c2code < 300:
                         credits_gained += as_int(dig(c2body, "credit_granted"))
                         parts.append("连登兑换「%s」%s" % (label, _redeem_reward_desc(c2body, tier)))
@@ -2491,13 +2554,13 @@ def run_growth(headers, endpoint):
         try:
             lcode, lbody = get(base + "/lottery/chances", headers)
             if _check_auth(lcode):
-                return 1, _auth_failure(lcode)
+                return _stop_for_auth(lcode)
             chances = 0 if _note_http(lcode, lbody, "查抽奖机会") else as_int(dig(lbody, "balance"))
             if chances > 0:
                 dcode, dbody = post(base + "/lottery/draw", headers,
                                     {"client_token": _client_token()})
                 if _check_auth(dcode):
-                    return 1, _auth_failure(dcode)
+                    return _stop_for_auth(dcode)
                 if 200 <= dcode < 300:
                     prize = dig(dbody, "prize_name") or dig(dbody, "prize") or "未知"
                     if not isinstance(prize, str):
@@ -2538,7 +2601,7 @@ def run_growth(headers, endpoint):
         try:
             qcode, qbody = get(base + "/buddy/quota", headers)
             if _check_auth(qcode):
-                return 1, _auth_failure(qcode)
+                return _stop_for_auth(qcode)
             if not _note_http(qcode, qbody, "查 Buddy 能量"):
                 affordable = as_int(dig(qbody, "affordable"))
                 max_open = as_int(dig(qbody, "max_open_count"), 1) or 1
@@ -2547,7 +2610,7 @@ def run_growth(headers, endpoint):
                     ocode, obody = post(base + "/buddy/open", headers,
                                         {"count": count, "client_token": _client_token()})
                     if _check_auth(ocode):
-                        return 1, _auth_failure(ocode)
+                        return _stop_for_auth(ocode)
                     if 200 <= ocode < 300:
                         name = dig(obody, "buddy") or dig(obody, "name") or dig(obody, "buddies")
                         if not isinstance(name, str):
@@ -3083,7 +3146,7 @@ def _run_one_account(action, auth_file, label=None, entry=None):
     # 只有具名账号（绑定过的）才带 uid 提示：没绑账号时输出与原来保持一致。
     out_entry = {"uid_hint": _uid_hint(session["account"].get("uid"))} if label else {}
     code, out, quiet, steps = _dispatch(action, headers, endpoint)
-    # 21:00 后未签且今日只尝试过 1 次：在同一次 silent 调用内补跑一次（#4）。
+    # 整轮签到失败时补跑一次（#4）；单账号轮次不触发，详见 _night_retry_due。
     if isinstance(out, dict):
         retry_code, out = _maybe_night_retry(action, out, entry, headers, endpoint)
         if out.get("skipped"):
@@ -3196,11 +3259,25 @@ def _run_rotation(action, contexts, warnings):
         _record_account_run(label, out, code, entry)
 
     out = {"result": "ALL", "total": total, "accounts": results, "credits_gained": credits,
+           "_rotation_summary": True,
            "needs_attention": overall != 0,
            "report": "共 %d 个账号 → %s" % (total, "；".join(
                "[%s] %s" % (row["account"], row["report"]) for row in results))}
     if warnings:
         out["account_warnings"] = warnings
+    # 汇总行才允许触发当天补跑；补跑执行完整轮转，不写掉其它账号的机会。
+    # 主轮可能已经耗尽预算，补跑必须独立计时，否则第一轮就全员 DEFERRED。
+    # _rotation_summary 会在 emit 前剥掉。
+    def _retry_rotation():
+        _start_budget(action, len(contexts))
+        return _run_rotation(action, contexts, warnings)
+
+    retry_code, out = _maybe_night_retry(
+        action, out, None, {}, "", retry_all=_retry_rotation,
+    )
+    if out.get("skipped"):
+        quiet_all = False
+    out.pop("_rotation_summary", None)
     if action in POLL_ACTIONS:
         # 空跑默认不落盘——一天要跑好几轮，全写进去只会把真正有价值的记录
         # 淹没在一串"Buddy 旅行中"里。要看完整过程就设 WORKBUDDY_GROWTH_LOG_EMPTY=1。

@@ -43,18 +43,49 @@ def now_ms() -> int:
     return int(time.time() * 1000)
 
 
+# retryAfter / retry_after 是「相对秒数」；reset / reset_at 是「绝对时间戳」。
+_RETRY_MS_RE = re.compile(r'"retry_after_ms"\s*:\s*"?(\d+(?:\.\d+)?)"?', re.I)
+_RETRY_REL_RE = re.compile(r'"(?:retryAfter|retry_after)"\s*:\s*"?(\d+(?:\.\d+)?)"?', re.I)
+_RETRY_ABS_RE = re.compile(r'"(?:reset|reset_at|resetAt)"\s*:\s*"?(\d+(?:\.\d+)?)"?', re.I)
+
+
 def parse_retry_ms(text: str) -> int | None:
-    """从上游错误体里猜重置时间。数值 <1e12 当秒，否则当毫秒。"""
+    """解析上游错误体里的重试时间，统一返回「相对毫秒」。
+
+    retryAfter / retry_after 是相对秒数：小于 1e12 乘 1000，否则已是毫秒。
+    reset / reset_at 是绝对时间戳：需减去当前时间换算成相对时长。
+    两种来源都返回相对毫秒，可直接用于 sleep 或与 now_ms() 相加得到绝对截止；
+    已过期的绝对时间戳返回 None，让调用方使用默认冷却。
+    """
     if not text:
         return None
-    m = re.search(r'"(?:reset|reset_at|resetAt|retryAfter|retry_after|retry_after_ms)"\s*:\s*"?(\d+(?:\.\d+)?)"?', text, re.I)
-    if not m:
-        return None
-    try:
-        v = float(m.group(1))
-    except ValueError:
-        return None
-    return int(v * 1000) if v < 1e12 else int(v)
+    now = now_ms()
+    m = _RETRY_MS_RE.search(text)
+    if m:
+        try:
+            return int(float(m.group(1)))
+        except ValueError:
+            return None
+    m = _RETRY_REL_RE.search(text)
+    if m:
+        try:
+            v = float(m.group(1))
+        except ValueError:
+            return None
+        return int(v * 1000) if v < 1e12 else int(v)
+    m = _RETRY_ABS_RE.search(text)
+    if m:
+        try:
+            v = float(m.group(1))
+        except ValueError:
+            return None
+        if v < 1e12:  # 绝对秒
+            v *= 1000
+        delta = int(v) - now
+        # 已过期/恰好到期：返回 None 让调用方用默认冷却，
+        # 不要返回 0（调用方 `if retry_rel` 会当假值，语义虽同但更易误读）。
+        return delta if delta > 0 else None
+    return None
 
 
 class Governance:

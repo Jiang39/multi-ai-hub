@@ -248,6 +248,9 @@ def force_refresh(uids: dict[str, str]) -> dict[str, dict[str, Any]]:
     """
     with _lock:
         for uid in uids:
+            # 只清 AT 探测态：rt: 前缀的 auth_rejected/renew_dead 是上游明确拒绝
+            # 的刷新态，必须由重登/刷新成功路径 clear_account_state 显式解除，
+            # 否则一次余额探测就能把已吊销账号放回网关选号池。
             _cache.pop(uid, None)
         # 同步清磁盘，避免下一次 _load() 重新载入旧状态
         try:

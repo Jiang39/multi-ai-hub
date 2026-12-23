@@ -38,17 +38,12 @@ class StatusFieldsTests(unittest.TestCase):
 
 
 class NightRetryTests(unittest.TestCase):
-    def test_before_21_no_retry(self):
-        out = {"result": "NETWORK"}
-        with mock.patch.object(sg, "datetime") as dt:
-            dt.now.return_value.hour = 20
-            self.assertFalse(sg._night_retry_due(out, {}, "silent"))
-
-    def test_after_21_retries_even_if_failed_earlier(self):
-        out = {"result": "NETWORK"}
+    def test_daytime_failure_retries_immediately(self):
+        out = {"result": "ALL", "_rotation_summary": True,
+               "accounts": [{"result": "NETWORK"}, {"result": "CLAIMED"}]}
         with tempfile.TemporaryDirectory() as td, mock.patch.object(sg, "NIGHT_RETRY_FILE", str(Path(td) / "nr.json")):
             with mock.patch.object(sg, "datetime") as dt:
-                dt.now.return_value.hour = 21
+                dt.now.return_value.hour = 10
                 dt.now.return_value.strftime.return_value = "2026-12-03"
                 self.assertTrue(sg._night_retry_due(out, {}, "silent"))
                 # 白天失败过（attempts=1）正是最需要补跑的场景：仍应补跑
@@ -58,6 +53,17 @@ class NightRetryTests(unittest.TestCase):
                 sg._mark_night_retried()
                 self.assertFalse(sg._night_retry_due(out, {}, "silent"))
 
+    def test_single_account_failure_does_not_consume_retry(self):
+        """单账号失败不能写掉当天补跑标记，否则轮转中第一个失败号会饿死其余账号。"""
+        with tempfile.TemporaryDirectory() as td, mock.patch.object(sg, "NIGHT_RETRY_FILE", str(Path(td) / "nr.json")):
+            with mock.patch.object(sg, "datetime") as dt:
+                dt.now.return_value.hour = 10
+                dt.now.return_value.strftime.return_value = "2026-12-03"
+                self.assertFalse(sg._night_retry_due({"result": "NETWORK"}, {}, "silent"))
+                summary = {"result": "ALL", "_rotation_summary": True,
+                           "accounts": [{"result": "NETWORK"}, {"result": "CLAIMED"}]}
+                self.assertTrue(sg._night_retry_due(summary, {}, "silent"))
+
     def test_night_retry_marker_survives_registry_failure(self):
         """补跑标记独立于注册表：注册表条目为空也不影响判据。"""
         with tempfile.TemporaryDirectory() as td, mock.patch.object(sg, "NIGHT_RETRY_FILE", str(Path(td) / "nr.json")):
@@ -65,12 +71,16 @@ class NightRetryTests(unittest.TestCase):
                 dt.now.return_value.hour = 22
                 dt.now.return_value.strftime.return_value = "2026-12-03"
                 sg._mark_night_retried()
-                self.assertFalse(sg._night_retry_due({"result": "NETWORK"}, None, "silent"))
+                summary = {"result": "ALL", "_rotation_summary": True,
+                           "accounts": [{"result": "NETWORK"}]}
+                self.assertFalse(sg._night_retry_due(summary, None, "silent"))
 
     def test_normal_result_no_retry(self):
+        summary = {"result": "ALL", "_rotation_summary": True,
+                   "accounts": [{"result": "CLAIMED"}, {"result": "ALREADY"}]}
         with mock.patch.object(sg, "datetime") as dt:
-            dt.now.return_value.hour = 22
-            self.assertFalse(sg._night_retry_due({"result": "CLAIMED"}, {}, "silent"))
+            dt.now.return_value.hour = 10
+            self.assertFalse(sg._night_retry_due(summary, {}, "silent"))
 
     def test_merge_skipped_keeps_result(self):
         out = {"result": "NETWORK", "report": "网络不可达", "needs_attention": True}
@@ -91,7 +101,7 @@ class NightRetryTests(unittest.TestCase):
         out = {"result": "NETWORK", "report": "网络不可达"}
         merged = sg._merge_night_retry(out, {"result": "CLAIMED", "report": "成功领取 100 积分"}, 0)
         self.assertEqual(merged["result"], "CLAIMED")
-        self.assertIn("21:00 补跑成功", merged["report"])
+        self.assertIn("补跑成功", merged["report"])
 
 
 class AccountAttemptsTests(unittest.TestCase):

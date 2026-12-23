@@ -97,7 +97,12 @@ def install(result: dict[str, Any], label: str = "", domain: str = "") -> dict[s
             tail = f"-{suffix}"
             name = base[:32 - len(tail)] + tail
             suffix += 1
-        entry = {"name": name, "uid": uid, "endpoint": "https://copilot.tencent.com"}
+        # 国际号注册表 endpoint 必须按 domain 推导：签到脚本 endpoint_for_session
+        # 优先读凭据 auth.domain（下面写入），注册表 endpoint 仅作展示/兜底，
+        # 写死国内域会让面板误显示国际号为国内端点。
+        endpoint = "https://www.workbuddy.ai" if "workbuddy.ai" in str(domain or "").lower() \
+            else "https://copilot.tencent.com"
+        entry = {"name": name, "uid": uid, "endpoint": endpoint}
         accounts.append(entry)
     else:
         entry["last_result"] = "ALREADY"
@@ -112,6 +117,9 @@ def install(result: dict[str, Any], label: str = "", domain: str = "") -> dict[s
             "refreshToken": result.get("refreshToken") or "",
             "expiresAt": expires,
             "refreshExpiresAt": refresh_expires,
+            # 签到脚本 endpoint_for_session() 读 auth.domain 决定国内/国际端点；
+            # 不写这里会让国际号签到打国内 copilot.tencent.com 而 401。
+            "domain": domain or "www.workbuddy.cn",
         },
     }, backup=True)
 

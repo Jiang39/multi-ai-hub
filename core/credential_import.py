@@ -60,10 +60,16 @@ def _unwrap(data: Any) -> list[dict]:
 
 
 def _as_ms(value: Any, now_ms: int) -> int:
-    """expires_at 兼容秒 / 毫秒；没有则默认 28 天。"""
+    """expires_at 兼容秒 / 毫秒 / 字符串数字；没有则默认 28 天。"""
     if isinstance(value, (int, float)):
         v = int(value)
         return v * 1000 if v < 1e12 else v
+    if isinstance(value, str) and value.strip():
+        try:
+            v = int(float(value.strip()))
+            return v * 1000 if v < 1e12 else v
+        except (ValueError, OverflowError):
+            pass
     return now_ms + 28 * 86400 * 1000
 
 
@@ -78,22 +84,23 @@ def import_accounts(raw: Any) -> dict[str, Any]:
     errors: list[str] = []
     for item in items:
         uid = str(_first_of(item, "uid", "user_id", "sub", default="") or "").strip()
-        token = str(_first_of(item, "access_token", "accessToken", default="") or "").strip()
+        # 保留 token 原始类型：$wbEncrypted 信封是 dict，必须先解密再转字符串。
+        # 早期版本在这里直接 str()，导致下面的 dict 分支永远为假、信封被当垃圾串导入。
+        token_raw = _first_of(item, "access_token", "accessToken", default="")
+        if isinstance(token_raw, dict):
+            try:
+                from . import workbuddy_native as wn
+                token = wn._plain_token(token_raw)
+            except Exception:
+                token = None
+            if not token:
+                errors.append(f"{uid[:8]}: access_token 是加密信封且本机无法解密")
+                continue
+        else:
+            token = str(token_raw or "").strip()
         if not uid or not token:
             errors.append("账号缺少 uid 或 access_token")
             continue
-        # $wbEncrypted 信封：借 workbuddy_native 的解密函数（明文 JSON 走不到这里）
-        if isinstance(token, dict):
-            try:
-                from . import workbuddy_native as wn
-                plain = wn._plain_token(token)
-            except Exception:
-                plain = None
-            if plain:
-                token = plain
-            else:
-                errors.append(f"{uid[:8]}: access_token 是加密信封且本机无法解密")
-                continue
         exp_ms = _as_ms(_first_of(item, "expires_at", "expiresAt"), now_ms)
         rt_exp_ms = _as_ms(_first_of(item, "refresh_expires_at", "refreshExpiresAt"),
                            now_ms + 30 * 86400 * 1000)

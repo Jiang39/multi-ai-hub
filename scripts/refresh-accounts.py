@@ -30,7 +30,8 @@ import urllib.request
 
 # 新统一框架：签到快照与网关池都在 multi-ai-hub 内。旧体系路径
 # (workbuddy-auto-signin / workbuddy-anthropic-gateway) 已弃用，网关不再读取。
-ROOT = r"D:\code\AI\multi-ai-hub"
+# ROOT 从脚本位置推导，避免硬编码本机绝对路径。
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SIGNIN_DIR = os.path.join(ROOT, "signin")
 # 计划任务 WorkingDirectory 是上一级 wb-tools，必须显式把仓库根加入 sys.path，
 # 否则后面的 `from core import refresh_lock / health_probe` 会 ImportError。

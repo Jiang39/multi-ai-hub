@@ -248,8 +248,13 @@ class Credential:
 
     @property
     def realm(self) -> str:
-        """账号所属域。国际号由登录态 auth.domain 判定，其余一律国内。"""
-        return "intl" if str(self.domain or "").lower() == INTL_DOMAIN else "cn"
+        """账号所属域。国际号由登录态 auth.domain 判定，其余一律国内。
+
+        用子串包含而非精确相等：与 workbuddy_data.load_accounts 的口径一致，
+        domain 变体（https://www.workbuddy.ai / api.workbuddy.ai）也能识别为国际号，
+        避免余额查询打国际站、请求路由打国内域导致 401/11128。
+        """
+        return "intl" if "workbuddy.ai" in str(self.domain or "").lower() else "cn"
 
 
 class AccountPool:
@@ -328,12 +333,19 @@ class AccountPool:
         self.credentials = list(by_uid.values())
         # 从磁盘恢复 auth_rejected：进程重启后内存集合是空的，若不恢复，
         # 上次运行标记的「已被上游明确拒绝」号会在重启后重新被选中并立刻 401。
-        # 取并集（不删除）：磁盘状态由重登/刷新成功显式清除，那时也会同步清内存集合。
+        # 以磁盘为准重建（而非只 add）：重登/刷新成功由面板进程清磁盘状态，
+        # 网关是独立进程，收不到面板的内存清除通知；只增不减会让已恢复的账号
+        # 永久留在网关进程的排除集合里，直到网关重启。
         try:
             from . import health_probe as _hp
-            for uid in by_uid:
-                if _hp.account_state(uid).get("state") == "auth_rejected":
-                    self.auth_rejected.add(uid)
+            _hp._load()
+            # 磁盘文件不可读/为空时 _load 保留旧 _cache，此时不能把内存集合清空，
+            # 否则一次读盘故障会误放行已吊销账号。只有确实读到状态文件才重建。
+            if _hp.STATE_FILE.exists():
+                disk_rejected = {uid for uid in by_uid
+                                 if _hp.account_state(uid).get("state") == "auth_rejected"}
+                with self.lock:
+                    self.auth_rejected = disk_rejected
         except Exception:
             pass
         # 从 ratelimit.json 恢复账号级冷却（含 401 失效标记），避免重启后重复命中失效账号。
@@ -1011,13 +1023,36 @@ def _image_part(block: dict[str, Any]) -> dict[str, Any] | None:
     return None
 
 
-def _tool_result_text(block: dict[str, Any]) -> str:
+def _tool_result_text(block: dict[str, Any]) -> str | list[dict[str, Any]]:
+    """Anthropic tool_result.content → OpenAI role=tool 的 content。
+
+    纯文本返回 str；若含 image block 则返回 OpenAI 多模态 parts，避免工具
+    返回的图片被静默丢弃（截图/图表类工具的结果模型必须能看到）。
+    """
     content = block.get("content")
     if isinstance(content, str):
         text = content
     elif isinstance(content, list):
-        text = "\n".join(x if isinstance(x, str) else (_as_record(x).get("text") or "")
-                         for x in content if isinstance(x, str) or _as_record(x).get("type") == "text")
+        parts: list[dict[str, Any]] = []
+        texts: list[str] = []
+        for x in content:
+            if isinstance(x, str):
+                texts.append(x)
+                continue
+            xb = _as_record(x)
+            if xb.get("type") == "text":
+                texts.append(str(xb.get("text") or ""))
+            elif xb.get("type") == "image":
+                part = _image_part(xb)
+                if part:
+                    parts.append(part)
+        if parts:
+            # 有图片：保留文本 + 图片 parts；is_error 时把文本标成 Error 前缀。
+            head = "\n".join(texts)
+            if block.get("is_error") is True:
+                head = f"Error: {head}"
+            return ([{"type": "text", "text": head}] if head else []) + parts
+        text = "\n".join(texts)
     elif content is not None:
         text = json.dumps(content, ensure_ascii=False)
     else:
@@ -1035,7 +1070,8 @@ def _user_messages(content: Any) -> list[dict[str, Any]]:
     for raw in content:
         b = _as_record(raw)
         if b.get("type") == "tool_result" and isinstance(b.get("tool_use_id"), str):
-            tools.append({"role": "tool", "tool_call_id": b["tool_use_id"], "content": _tool_result_text(b)})
+            tools.append({"role": "tool", "tool_call_id": b["tool_use_id"],
+                          "content": _tool_result_text(b)})  # str 或 OpenAI 多模态 parts
         elif b.get("type") == "text" and isinstance(b.get("text"), str):
             parts.append({"type": "text", "text": b["text"]})
         elif b.get("type") == "image":
@@ -1067,6 +1103,124 @@ def _assistant_message(content: Any) -> dict[str, Any]:
     if calls:
         msg["tool_calls"] = calls
     return msg
+
+
+def _openai_image_to_anthropic(url: str) -> dict[str, Any]:
+    """OpenAI image_url（data: URI 或 http(s) URL）→ Anthropic image block。"""
+    if url.startswith("data:"):
+        try:
+            header, data = url.split(",", 1)
+            media = header[5:].split(";")[0] or "image/png"
+            if ";base64" in header:
+                return {"type": "image", "source": {"type": "base64",
+                                                     "media_type": media, "data": data}}
+        except ValueError:
+            pass
+    return {"type": "image", "source": {"type": "url", "url": url}}
+
+
+def _openai_messages_to_anthropic(msgs: Any) -> tuple[str, list[dict[str, Any]]]:
+    """OpenAI messages → (system_text, Anthropic messages)。
+
+    build_upstream_body 期望 Anthropic Messages 格式（_user_messages /
+    _assistant_message 处理 text/image/tool_use/tool_result blocks）。OpenAI
+    客户端把工具调用放在 assistant.tool_calls、工具结果放在 role=tool、
+    图片放在 content[].image_url；若不翻译，这些字段会被静默丢弃，导致
+    多轮工具调用断链、图片请求变成空消息。
+    """
+    system_parts: list[str] = []
+    out: list[dict[str, Any]] = []
+    tool_use_idx = 0  # 省略 id 时的占位序号，与 tool_result 的省略 id 一一对应
+    tool_result_idx = 0
+    for m in msgs if isinstance(msgs, list) else []:
+        if not isinstance(m, dict):
+            continue
+        role = m.get("role")
+        content = m.get("content")
+        if role == "system":
+            if isinstance(content, str):
+                system_parts.append(content)
+            elif isinstance(content, list):
+                system_parts.extend(b.get("text", "") for b in content
+                                    if isinstance(b, dict) and b.get("type") == "text")
+            continue
+        if role == "assistant":
+            blocks: list[dict[str, Any]] = []
+            if isinstance(content, str) and content:
+                blocks.append({"type": "text", "text": content})
+            elif isinstance(content, list):
+                for b in content:
+                    if isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("text"), str):
+                        blocks.append({"type": "text", "text": b["text"]})
+            for tc in (m.get("tool_calls") or []):
+                if not isinstance(tc, dict):
+                    continue
+                fn = tc.get("function")
+                if not isinstance(fn, dict) or not isinstance(fn.get("name"), str):
+                    continue
+                args = fn.get("arguments")
+                try:
+                    inp = json.loads(args) if isinstance(args, str) else (args or {})
+                except (ValueError, TypeError):
+                    inp = {}
+                # 部分客户端省略 tool_call id；生成稳定占位 id，避免空 id 在
+                # 下游 _assistant_message 转成 toolu_<idx> 后与 tool_result 对不上。
+                tc_id = str(tc.get("id") or "") or f"toolu_{tool_use_idx}"
+                tool_use_idx += 1
+                blocks.append({"type": "tool_use", "id": tc_id,
+                               "name": fn["name"], "input": inp})
+            out.append({"role": "assistant", "content": blocks})
+            continue
+        if role == "tool":
+            # OpenAI role=tool 的 content 可以是 str 或多模态 parts；翻成
+            # Anthropic tool_result.content，保留内嵌图片。
+            if isinstance(content, str):
+                tr_content: Any = content
+            elif isinstance(content, list):
+                tr_blocks: list[dict[str, Any]] = []
+                for b in content:
+                    if not isinstance(b, dict):
+                        continue
+                    if b.get("type") == "text" and isinstance(b.get("text"), str):
+                        tr_blocks.append({"type": "text", "text": b["text"]})
+                    elif b.get("type") == "image_url":
+                        iu = b.get("image_url")
+                        url = iu.get("url") if isinstance(iu, dict) else None
+                        if isinstance(url, str) and url:
+                            tr_blocks.append(_openai_image_to_anthropic(url))
+                tr_content = tr_blocks or json.dumps(content, ensure_ascii=False)
+            else:
+                tr_content = json.dumps(content, ensure_ascii=False)
+            tr_id = str(m.get("tool_call_id") or "")
+            if not tr_id:
+                # 客户端省略 id 时与 assistant.tool_calls 的 toolu_<idx> 占位 id
+                # 按各自出现顺序对齐，不受中间普通消息影响。
+                tr_id = f"toolu_{tool_result_idx}"
+            tool_result_idx += 1
+            tr = {"type": "tool_result", "tool_use_id": tr_id,
+                  "content": tr_content}
+            out.append({"role": "user", "content": [tr]})
+            continue
+        # user（及其他）：把 OpenAI content part 逐块翻译成 Anthropic block。
+        if isinstance(content, str):
+            out.append({"role": "user", "content": content})
+        elif isinstance(content, list):
+            blocks = []
+            for b in content:
+                if not isinstance(b, dict):
+                    continue
+                t = b.get("type")
+                if t == "text" and isinstance(b.get("text"), str):
+                    blocks.append({"type": "text", "text": b["text"]})
+                elif t == "image_url":
+                    iu = b.get("image_url")
+                    url = iu.get("url") if isinstance(iu, dict) else None
+                    if isinstance(url, str) and url:
+                        blocks.append(_openai_image_to_anthropic(url))
+            out.append({"role": "user", "content": blocks})
+        else:
+            out.append({"role": "user", "content": ""})
+    return "\n".join(system_parts).strip(), out
 
 
 def build_upstream_body(req: dict[str, Any], cfg: dict[str, Any], model: str,
@@ -1196,15 +1350,26 @@ def _upstream_base(cfg: dict[str, Any], cred: Credential, kind: str = "chat") ->
     return str(up.get(key, "")).rstrip("/")
 
 
-def forward_chat(cfg: dict[str, Any], cred: Credential, token: str, body: dict[str, Any]) -> tuple[int, Any]:
+def forward_chat(cfg: dict[str, Any], cred: Credential, token: str, body: dict[str, Any],
+                 headers_out: dict[str, str] | None = None) -> tuple[int, Any]:
+    """调用上游 chat；headers_out 传入 dict 时回填响应头（不改返回值，兼容旧调用）。
+
+    上游把限流重置时间放在响应头（retry-after / anthropic-ratelimit-reset /
+    x-ratelimit-reset），之前被丢弃，只能靠响应体猜。需要冷却时调用方传入
+    headers_out 即可拿到权威值。
+    """
     up = cfg.get("upstream") or {}
     url = _upstream_base(cfg, cred, "chat") + str(up.get("chatPath", ""))
     req = Request(url, data=json.dumps(body, ensure_ascii=False).encode(),
                   headers=_upstream_headers(cred, token), method="POST")
     try:
         with urlopen(req, timeout=int(up.get("timeoutMs") or 300000) / 1000) as res:
+            if headers_out is not None:
+                headers_out.update({str(k).lower(): str(v) for k, v in res.headers.items()})
             return res.status, res.read().decode("utf-8", "replace")
     except HTTPError as e:
+        if headers_out is not None:
+            headers_out.update({str(k).lower(): str(v) for k, v in e.headers.items()})
         return e.code, e.read().decode("utf-8", "replace")
     except Exception as e:
         return 0, str(e)[:300]
@@ -1220,6 +1385,56 @@ def parse_rate_limit_reset(msg: str) -> tuple[int, str] | None:
         return int(dt.timestamp() * 1000), dt.strftime("%m-%d %H:%M:%S")
     except ValueError:
         return None
+
+
+def parse_header_reset(headers: dict[str, str]) -> tuple[int, str] | None:
+    """从上游响应头解析限流重置时间 → (绝对毫秒截止, 可读文本)。
+
+    retry-after 是相对秒数（也可能是 HTTP 日期）；anthropic-ratelimit-reset /
+    x-ratelimit-reset 是 Unix 秒时间戳。优先用绝对值头，其次 retry-after。
+    没有可信头时返回 None，调用方回退到响应体解析。
+    """
+    if not headers:
+        return None
+    from datetime import datetime
+    from email.utils import parsedate_to_datetime
+    # 绝对时间戳头（Unix 秒）
+    for name in ("anthropic-ratelimit-reset", "x-ratelimit-reset", "ratelimit-reset"):
+        raw = headers.get(name)
+        if not raw:
+            continue
+        try:
+            v = float(str(raw).strip())
+            if v <= 0:
+                continue
+            # 秒级时间戳（<1e12）转毫秒；已经是毫秒则直接用。
+            until = int(v * 1000) if v < 1e12 else int(v)
+            if until <= now_ms() + 7 * 86400_000:  # 防异常值（超过 7 天不采信）
+                return until, datetime.fromtimestamp(until / 1000).strftime("%m-%d %H:%M:%S")
+        except (ValueError, OverflowError, OSError):
+            continue
+    # retry-after：相对秒数，或 HTTP 日期（RFC 7231）
+    raw = headers.get("retry-after")
+    if raw:
+        text = str(raw).strip()
+        try:
+            secs = float(text)
+        except ValueError:
+            try:
+                dt = parsedate_to_datetime(text)
+            except (TypeError, ValueError, OverflowError):
+                dt = None
+            if dt is not None:
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=datetime.now().astimezone().tzinfo)
+                until = int(dt.timestamp() * 1000)
+                if until > now_ms() and until <= now_ms() + 7 * 86400_000:
+                    return until, datetime.fromtimestamp(until / 1000).strftime("%m-%d %H:%M:%S")
+        else:
+            if secs >= 0:
+                until = now_ms() + int(secs * 1000)
+                return until, datetime.fromtimestamp(until / 1000).strftime("%m-%d %H:%M:%S")
+    return None
 
 
 # ---------------------------------------------------------------- Anthropic 流式翻译
@@ -1596,8 +1811,20 @@ def pause_account_on_restriction(uid: str, cfg: dict[str, Any] | None = None) ->
         cur = [str(x).strip() for x in (cfg.get("pausedAccounts") or [])
                if isinstance(x, str) and str(x).strip()]
         low = {x.lower() for x in cur}
-        # 已暂停或已有能匹配该 uid 的条目（前缀/uin/昵称口径由 is_account_paused 判定）
-        if ident.lower() in low or any(ident.lower().startswith(x) for x in low):
+        # 去重口径必须与 is_account_paused 一致（uid/uid[:8]/uin/nickname 精确相等）。
+        # 旧代码用 startswith 宽松匹配：名单里有 "a1b2" 这类短前缀时会误判"已暂停"
+        # 而不写入，但 is_account_paused 精确比较判为未暂停，重启后该号又被选中。
+        cred = Credential(uid=ident, uin="", nickname="", access_token="",
+                          refresh_token=None, expires_at=None, refresh_expires_at=None,
+                          domain=None, enterprise_id=None)
+        # 真实账号的 uin/nickname 从池里补齐，确保四候选都参与精确比较。
+        for c in POOL.credentials:
+            if c.uid == ident or c.uid.startswith(ident) or ident.startswith(c.uid):
+                cred = c
+                break
+        candidates = {str(v).lower() for v in (
+            cred.uid, cred.uid[:8] if cred.uid else "", cred.uin, cred.nickname) if v}
+        if candidates & low:
             return False
         cur.append(ident)
         cfg["pausedAccounts"] = cur
@@ -1662,20 +1889,11 @@ def chat_sync(model: str, payload: dict[str, Any],
         "max_tokens": payload.get("max_tokens") or DEFAULT_MAX_TOKENS,
     }
     # OpenAI messages → 原生 body（复用 build_upstream_body 的 _system/_user/_assistant 翻译）
-    msgs = payload.get("messages") or []
-    for m in msgs:
-        if not isinstance(m, dict):
-            continue
-        role = m.get("role")
-        content = m.get("content")
-        if role == "system":
-            req["system"] = (req["system"] + "\n" + str(content or "")).strip()
-        elif role == "assistant":
-            req["messages"].append({"role": "assistant", "content": content})
-        elif role == "tool":
-            req["messages"].append({"role": "user", "content": "tool result: " + str(content or "")})
-        else:
-            req["messages"].append({"role": "user", "content": content})
+    # 必须先把 OpenAI 特有的 tool_calls / role=tool / image_url 翻译成 Anthropic
+    # blocks，否则多轮工具调用与图片会被静默丢弃。
+    sys_text, anthropic_msgs = _openai_messages_to_anthropic(payload.get("messages"))
+    req["system"] = sys_text
+    req["messages"] = anthropic_msgs
     body = build_upstream_body(req, cfg, real, require_system=(cred.realm == "intl"))
     # Anthropic tools → OpenAI function（build_upstream_body 只认 input_schema，这里补一层）
     oa_tools = payload.get("tools") or []
@@ -1700,7 +1918,7 @@ def chat_sync(model: str, payload: dict[str, Any],
             # 用 rate_limit_error + retryAfterSeconds 让 service.chat 把它当可重试
             # 限流处理：mark_account 后 for 循环自动换下一个未冷却账号。
             return {"error": {"message": '账号受限已暂停，正在切换其他账号 {"retryAfter":14400}',
-                              "type": "rate_limit_error", "status": 403,
+                              "type": "rate_limit_error", "status": 403, "code": 11140,
                               "retryAfterSeconds": 14400}}
         if status == 429:
             # 上游 429 是「账号×模型」级：只封这个账号的当前模型，
@@ -1835,7 +2053,8 @@ def handle_messages(req: dict[str, Any], preferred: str | None = None
         used_model = model
         body = build_upstream_body(req, cfg, model, require_system=(cred.realm == "intl"))
         started = now_ms()
-        status, res = forward_chat(cfg, cred, POOL.token_for(cred), body)
+        resp_headers: dict[str, str] = {}
+        status, res = forward_chat(cfg, cred, POOL.token_for(cred), body, resp_headers)
         token_expired = False
 
         if status == 401:
@@ -1844,7 +2063,8 @@ def handle_messages(req: dict[str, Any], preferred: str | None = None
             if refreshed:
                 cred = refreshed
                 _log(f"   {POOL.label(cred)} 令牌已刷新，重试")
-                status, res = forward_chat(cfg, cred, POOL.token_for(cred), body)
+                resp_headers.clear()  # 刷新重试的响应头不能沿用旧 401 的头
+                status, res = forward_chat(cfg, cred, POOL.token_for(cred), body, resp_headers)
             else:
                 # 401 且刷新失败：access token 已被上游明确拒绝 → 完全不可用，必须重登。
                 POOL.mark_auth_rejected(cred.uid)
@@ -1856,12 +2076,18 @@ def handle_messages(req: dict[str, Any], preferred: str | None = None
 
         last_status = status
         last_message = res if isinstance(res, str) else ""
+        # 首次 429 是否已记账：主分支这里记一次，下面 retry 循环首次迭代
+        # （cur==cred）也会记。若重复记，recent_429 从 1 变 2，直接触发
+        # "连续二次才升级账号级冷却"的分支，与"第一次只冷模型"的设计相反。
+        first_429_recorded = False
         if status == 429:
-            reset = parse_rate_limit_reset(last_message)
+            # 优先用上游响应头的权威重置时间，回退到响应体文本解析。
+            reset = parse_header_reset(resp_headers) or parse_rate_limit_reset(last_message)
             if reset:
                 MODEL_COOLDOWNS.mark(cred.uin or cred.uid, model, reset[0])
             else:
                 POOL.note_rate_limit(cred.uid, model, cfg)
+            first_429_recorded = True
         # 内容救援记忆（默认关闭）：同形状请求若已确认必须 strip，直接发无 system 的 body
         mem_enabled = bool(cfg.get("contentRescueMemory", False))
         shape_key = _strip_shape_key(body, model) if mem_enabled else ""
@@ -1957,12 +2183,17 @@ def handle_messages(req: dict[str, Any], preferred: str | None = None
             while status in (429, 401) and len(tried) < _failover_limit(cfg, POOL):
                 # 429 只记模型级（账号级会把该账号其它模型一起停掉）；
                 # 401 才是账号级失效，由下面的分支记账号级冷却。
-                reset = parse_rate_limit_reset(last_message)
+                # 换号后的响应头由下面 forward_chat 的 resp_headers 回填，优先用它。
+                reset = parse_header_reset(resp_headers) or parse_rate_limit_reset(last_message)
                 if status == 429:
-                    if reset:
-                        MODEL_COOLDOWNS.mark(cur.uin or cur.uid, model, reset[0])
-                    else:
-                        POOL.note_rate_limit(cur.uid, model, cfg)
+                    # 循环首次迭代的 cur 就是主分支那个 cred，已经记过一次，跳过；
+                    # 换到别的账号后的 429 才在这里记。
+                    if not (first_429_recorded and cur.uid == cred.uid):
+                        if reset:
+                            MODEL_COOLDOWNS.mark(cur.uin or cur.uid, model, reset[0])
+                        else:
+                            POOL.note_rate_limit(cur.uid, model, cfg)
+                    first_429_recorded = False
                     # 换号前短退避：避免 429 后立刻把下一个账号也打爆。
                     # 0.25s 起步指数到 2s，±20% 抖动；只影响重试路径，不阻塞首请求。
                     _rb = min(2.0, 0.25 * (2 ** min(len(tried) - 1, 3)))
@@ -1980,14 +2211,16 @@ def handle_messages(req: dict[str, Any], preferred: str | None = None
                 cur = nxt
                 tried.add(nxt.uid)
                 attempt_start = now_ms()
-                status, res = forward_chat(cfg, cur, POOL.token_for(cur), body)
+                resp_headers.clear()  # 换号后重新采集该账号的响应头
+                status, res = forward_chat(cfg, cur, POOL.token_for(cur), body, resp_headers)
                 last_status = status
                 last_message = res if isinstance(res, str) else ""
                 if status == 401:
                     refreshed = POOL.refresh(cur)
                     if refreshed:
                         cur = refreshed
-                        status, res = forward_chat(cfg, cur, POOL.token_for(cur), body)
+                        resp_headers.clear()  # 刷新重试的响应头不能沿用旧 401 的头
+                        status, res = forward_chat(cfg, cur, POOL.token_for(cur), body, resp_headers)
                         last_status = status
                         last_message = res if isinstance(res, str) else ""
                     if status == 401:
@@ -2039,6 +2272,9 @@ def handle_messages(req: dict[str, Any], preferred: str | None = None
                     # 换到的号也被风控：同样暂停它，继续换（受 _failover_limit 约束）
                     pause_account_on_restriction(cur.uid, cfg)
                     POOL.mark_limited(cur.uid, ms=24 * 3600_000)
+            # 同步 cred：若所有候选都失败、下面进入模型回退，下一轮必须用已验证
+            # 可用的 cur 而不是原始已被暂停的 cred（401 分支在 1944 行已这么做）。
+            cred = cur
             status = last_status
 
         if not cfg.get("modelFallback") or status not in FALLBACK_STATUSES:
